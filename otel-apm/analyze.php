@@ -316,6 +316,38 @@ function bursts(array $times): array
     return $out;
 }
 
+/**
+ * Compiled Twig classes (__TwigTemplate_<hash>) to template names. Sampled
+ * stack spans carry the compiled file paths; each compiled file names its
+ * template in a comment above the class.
+ *
+ * @return array<string, string> class name => template
+ */
+function twigTemplates(array $spans): array
+{
+    $dirs = [];
+    foreach ($spans as $s) {
+        if (!str_contains($s['name'], '__TwigTemplate_')) {
+            continue;
+        }
+        preg_match_all('#(/[^\s():]+)/[0-9a-f]{2}/[0-9a-f]{20,}\.php#', (string) ($s['attrs']['code.stacktrace'] ?? ''), $m);
+        foreach ($m[1] as $dir) {
+            $dirs[$dir] = true;
+        }
+    }
+    $map = [];
+    foreach (array_keys($dirs) as $dir) {
+        foreach (glob("{$dir}/*/*.php") ?: [] as $file) {
+            $head = (string) @file_get_contents($file, false, null, 0, 4096);
+            if (preg_match('#/\* (.+?) \*/\s*class (__TwigTemplate_\w+)#', $head, $m)) {
+                $map[$m[2]] = $m[1];
+            }
+        }
+    }
+
+    return $map;
+}
+
 function median(array $values): float|int
 {
     sort($values);
@@ -563,6 +595,8 @@ function buildReport(string $traceId, int $wait, array $cfg): array
     }
     $phpList = array_values($phpSpans);
     usort($phpList, fn ($a, $b) => $b['self'] <=> $a['self']);
+    $twig = twigTemplates($spans);
+    $template = fn (string $name) => preg_match('/__TwigTemplate_\w+/', $name, $m) ? ($twig[$m[0]] ?? null) : null;
 
     $groupList = array_values($groups);
     $byCount = $groupList;
@@ -612,6 +646,7 @@ function buildReport(string $traceId, int $wait, array $cfg): array
         ],
         'summary' => [
             'duration_ms' => ms($duration),
+            'without_http_ms' => ms($duration - $httpNs),
             'spans' => count($spans),
             'queries' => count($queries),
             'distinct_statements' => count($groups),
@@ -635,6 +670,7 @@ function buildReport(string $traceId, int $wait, array $cfg): array
             'quiet_stretches' => $stretches,
             'spans' => array_map(fn ($p) => [
                 'span' => $p['span'],
+                'template' => $template($p['span']),
                 'count' => $p['count'],
                 'self_ms' => ms($p['self']),
                 'total_ms' => ms($p['total']),
@@ -673,6 +709,7 @@ function medianReport(array $reports): array
             'run' => $i + 1,
             'trace_id' => $r['trace_id'],
             'duration_ms' => $r['summary']['duration_ms'],
+            'without_http_ms' => $r['summary']['without_http_ms'],
             'db_ms' => $r['summary']['db_ms'],
             'queries' => $r['summary']['queries'],
             'cold' => false,
@@ -696,6 +733,7 @@ function medianReport(array $reports): array
         'reported_run' => $pick['run'],
         'first_run_cold' => $cold,
         'duration_ms' => $stat('duration_ms'),
+        'without_http_ms' => $stat('without_http_ms'),
         'db_ms' => $stat('db_ms'),
         'queries' => $stat('queries'),
         'list' => $runs,
@@ -790,14 +828,17 @@ function printReport(array $report, array $cfg): void
             $out[] = sprintf('  %8.1f ms  at +%s ms, %s', $q['ms'], $q['at_ms'], $where);
         }
         if ($php['spans']) {
-            $out[] = '  PHP spans by self time:';
+            $out[] = '  PHP spans by self time (sampled, so only as exact as the sampling interval):';
             foreach ($php['spans'] as $p) {
-                $out[] = sprintf('  %8.1f ms  %5d×  %s', $p['self_ms'], $p['count'], clip($p['span'], $full, 140));
+                $out[] = sprintf(
+                    '  %8.1f ms  %5d×  %s%s', $p['self_ms'], $p['count'], clip($p['span'], $full, 140),
+                    $p['total_ms'] > $p['self_ms'] ? " ({$p['total_ms']} ms with what it calls)" : ''
+                ) . (($p['template'] ?? null) ? "  template: {$p['template']}" : '');
             }
         } else {
             $out[] = '  The trace has no spans for PHP code, so this is where the time sits, not which code uses it.';
             $out[] = "  For that, profile the page (ddev xhprof on), or turn on sampled stack spans:";
-            $out[] = '  ddev dotenv set .ddev/.env.web.otel-apm --otel-php-inferred-spans-enabled=true && ddev restart';
+            $out[] = '  ddev dotenv set .ddev/.env.web.otel-apm --otel-php-inferred-spans-enabled=true --otel-php-inferred-spans-sampling-interval=10ms && ddev restart';
         }
     }
 
@@ -840,10 +881,17 @@ function printReport(array $report, array $cfg): void
 function compareReports(array $a, array $b, bool $json): void
 {
     $rows = [
-        'duration_ms' => 'Duration ms', 'db_ms' => 'Database ms', 'other_ms' => 'PHP/other ms', 'http_ms' => 'Outgoing HTTP ms',
+        'duration_ms' => 'Duration ms', 'without_http_ms' => '  without outgoing HTTP', 'db_ms' => 'Database ms', 'other_ms' => 'PHP/other ms', 'http_ms' => 'Outgoing HTTP ms',
         'n_plus_one_ms' => 'N+1 loops ms', 'queries' => 'Queries', 'distinct_statements' => 'Distinct statements',
         'schema_queries' => 'Schema lookups', 'http_calls' => 'HTTP calls', 'errors' => 'Errors',
     ];
+    // Reports from before this field existed.
+    foreach ([&$a, &$b] as &$rep) {
+        if (!isset($rep['summary']['without_http_ms']) && isset($rep['summary']['duration_ms'], $rep['summary']['http_ms'])) {
+            $rep['summary']['without_http_ms'] = round($rep['summary']['duration_ms'] - $rep['summary']['http_ms'], 1);
+        }
+    }
+    unset($rep);
     $summary = [];
     foreach ($rows as $key => $label) {
         $x = $a['summary'][$key] ?? null;
@@ -899,12 +947,19 @@ function compareReports(array $a, array $b, bool $json): void
     $ra = $a['runs'] ?? null;
     $rb = $b['runs'] ?? null;
     if ($ra && $rb) {
-        $overlap = $rb['duration_ms']['min'] <= $ra['duration_ms']['max'] && $ra['duration_ms']['min'] <= $rb['duration_ms']['max'];
+        // Outgoing HTTP is someone else's speed: with a real share of it, judge the time without it.
+        $external = max($a['summary']['http_ms'] ?? 0, $b['summary']['http_ms'] ?? 0) >= 0.05 * max($a['summary']['duration_ms'], $b['summary']['duration_ms']);
+        $key = $external && isset($ra['without_http_ms'], $rb['without_http_ms']) ? 'without_http_ms' : 'duration_ms';
+        $overlap = $rb[$key]['min'] <= $ra[$key]['max'] && $ra[$key]['min'] <= $rb[$key]['max'];
         $notes[] = sprintf(
-            'Duration over the runs: before %s to %s ms, after %s to %s ms. %s',
-            $ra['duration_ms']['min'], $ra['duration_ms']['max'], $rb['duration_ms']['min'], $rb['duration_ms']['max'],
+            '%s over the runs: before %s to %s ms, after %s to %s ms. %s',
+            $key === 'duration_ms' ? 'Duration' : 'Duration without outgoing HTTP',
+            $ra[$key]['min'], $ra[$key]['max'], $rb[$key]['min'], $rb[$key]['max'],
             $overlap ? 'The ranges overlap, so the time difference may be noise.' : 'The ranges do not overlap, so the time difference is real.'
         );
+        if ($key === 'without_http_ms') {
+            $notes[] = 'Outgoing HTTP calls take a different time on every run; compare the line without them.';
+        }
     } else {
         $notes[] = 'At least one side is a single run. Times differ from run to run, and a first run after a change is often cold; query counts are the firmer signal. For medians: ddev apm analyze /path --repeat=5 --json';
     }
@@ -939,15 +994,15 @@ function compareReports(array $a, array $b, bool $json): void
         );
     }
     $out[] = '';
-    $out[] = sprintf('%-20s %10s %10s   %s', '', 'before', 'after', 'change');
+    $out[] = sprintf('%-24s %10s %10s   %s', '', 'before', 'after', 'change');
     foreach ($summary as $key => $row) {
         $out[] = sprintf(
-            '%-20s %10s %10s   %s%s', $rows[$key], $row['before'] ?? '-', $row['after'] ?? '-',
+            '%-24s %10s %10s   %s%s', $rows[$key], $row['before'] ?? '-', $row['after'] ?? '-',
             $row['change'] === null ? '' : ($row['change'] == 0 ? '=' : signed($row['change'])),
             $row['change'] && $row['change_pct'] !== null ? ' (' . signed($row['change_pct']) . '%)' : ''
         );
     }
-    $out[] = sprintf('%-20s %10d %10d   %s', 'N+1 candidates', $nA, $nB, $nA === $nB ? '=' : signed($nB - $nA));
+    $out[] = sprintf('%-24s %10d %10d   %s', 'N+1 candidates', $nA, $nB, $nA === $nB ? '=' : signed($nB - $nA));
     $out[] = '';
     if ($statements) {
         $out[] = 'Statements that run a different number of times' . ($exact ? '' : ' (only those in the reports\' top lists)');

@@ -121,17 +121,49 @@ How to read it:
   errors are counted apart, as `(+1 dev-only)`.
 - **PHP/other time** shows where in the request the PHP time sits: the longest
   stretches without any query, each with the statement that ran just before
-  it. The trace only has spans for queries and HTTP calls, so it can't say
-  which PHP code used that time. For that, profile the page with
-  `ddev xhprof on`, or turn on sampled stack spans (see
-  [Configuration](#configuration)); the report then lists those spans by self
-  time.
+  it. The trace only has spans for queries and HTTP calls, so by default it
+  can't say which PHP code used that time. See
+  [Which PHP code uses the time](#which-php-code-uses-the-time).
 - Statements are grouped with their values replaced by `?`. The distro doesn't
   record bound parameter values. "Identical SQL every time" means the exact same
   query ran repeatedly (no parameters), so caching or hoisting it fixes it.
 - The SQL tells you *what* repeats, not *where* in the code. Search the code
   for the table names, or open the trace in Jaeger (link at the top) to see
   what runs around the loop.
+
+### Which PHP code uses the time
+
+Turn on inferred spans: the distro then samples the PHP call stack during each
+request and adds a span for every function it sees running.
+
+```bash
+ddev dotenv set .ddev/.env.web.otel-apm --otel-php-inferred-spans-enabled=true --otel-php-inferred-spans-sampling-interval=10ms
+ddev restart
+```
+
+The PHP/other section then gets a list of those spans by self time (excerpt
+from a Craft contact page):
+
+```text
+  PHP spans by self time (sampled, so only as exact as the sampling interval):
+      46.3 ms      1×  HTMLPurifier_AttrCollections::performInclusions (53.3 ms with what it calls)
+      41.3 ms      1×  craft\services\Images::getCanUseImagick (51.2 ms with what it calls)
+       4.1 ms      1×  __TwigTemplate_3a1dc580…::doDisplay (108.6 ms with what it calls)  template: _blocks/form.twig
+```
+
+- **Self time** is the time in the function itself. "With what it calls" adds
+  the functions below it that were also sampled, so a template with little
+  self time and a large total spends its time in what it renders.
+- **template:** compiled Twig classes are looked up in the compiled template
+  files, which gives the template's name.
+- It is a sample. The default interval is 50 ms, which finds only a handful of
+  functions on a 300 ms page and is exact to about 50 ms. 10 ms gives a usable
+  list. A function shorter than the interval can be missed in one run and
+  show up in the next.
+- Sampling adds overhead, so turn it off again before you measure a change
+  (`--otel-php-inferred-spans-enabled=false`, then `ddev restart`).
+
+For exact numbers per function, profile the page with `ddev xhprof on`.
 
 ### Measuring a change: `--repeat` and `ddev apm compare`
 
@@ -154,11 +186,12 @@ The comparison (example):
 Before  https://my-blog.ddev.site/products  trace 3fb2c2c9…  (median of 5 runs)
 After   https://my-blog.ddev.site/products  trace 7ea4150b…  (median of 5 runs, cold first run left out)
 
-                         before      after   change
-Duration ms               673.7      580.7   -93 (-14%)
-Database ms               161.3      113.3   -48 (-30%)
-Queries                    1498        254   -1244 (-83%)
-N+1 candidates                6          4   -2
+                             before      after   change
+Duration ms                   673.7      580.7   -93 (-14%)
+  without outgoing HTTP       673.5      580.4   -93.1 (-14%)
+Database ms                   161.3      113.3   -48 (-30%)
+Queries                        1498        254   -1244 (-83%)
+N+1 candidates                    6          4   -2
 
 Statements that run a different number of times
   636× → 49×        SELECT … FROM `imagetransformindex` WHERE ((`assetId`=?) AND …
@@ -169,6 +202,11 @@ Each side is a saved `--json` file or a trace ID that is still in Jaeger.
 `ddev apm compare a.json b.json --json` gives the comparison as JSON. With
 several runs on both sides it also says whether the two duration ranges
 overlap, which means the time difference may be noise.
+
+**Without outgoing HTTP** is the duration minus the time in outgoing HTTP
+calls. An external API answers in a different time on every run, and that
+ends up in the total; when a page makes such calls, read this line. The
+overlap check then uses it as well.
 
 ### In scripts
 
@@ -191,7 +229,11 @@ thousands of spans, too many for Jaeger's MCP tools: they return 20 spans at a
 time and can't count or group. In `summary`, `errors` leaves out
 the dev-only ones (`dev_only_errors`), and `schema_queries` counts the schema
 lookups. Each candidate has `loop_ms` (the time on its line) and `window_ms`
-(first to last run, pauses included). To check a fix, save the JSON before and
+(first to last run, pauses included). `php_time` holds the PHP/other section:
+`quiet_stretches` (each with `ms`, `at_ms`, and the `after_statement` and
+`before_statement` around it), `quiet_ms` and `between_queries_ms`, and
+`spans`. That list is empty unless inferred spans are on; then each entry has
+`span`, `self_ms`, `total_ms`, `count` and, for Twig, `template`. To check a fix, save the JSON before and
 after with `--repeat=5` and run `ddev apm compare`.
 
 ## Finding N+1 queries in the Jaeger UI
@@ -221,7 +263,7 @@ Change them with `ddev dotenv set`, for example:
 
 ```bash
 ddev dotenv set .ddev/.env.web.otel-apm --otel-service-name=my-shop
-ddev dotenv set .ddev/.env.web.otel-apm --otel-php-inferred-spans-enabled=true  # sampled PHP stack spans
+ddev dotenv set .ddev/.env.web.otel-apm --otel-php-inferred-spans-enabled=true  # sampled PHP stack spans, see "Which PHP code uses the time"
 ddev dotenv set .ddev/.env.web.otel-apm --otel-php-transaction-url-groups='/product/*,/blog/*'
 ```
 
