@@ -222,7 +222,8 @@ Summarises one trace: time in DB vs PHP, N+1 candidates (same statement run
 many times in a row), where the PHP time sits, most repeated and slowest
 statements, outgoing HTTP calls and errors.
 
-  (nothing)       the most recent trace
+  (nothing)       the most recent trace. After --repeat that is the last run,
+                  not the median one: pass the trace id the report printed
   /path or URL    requests that page now and analyses exactly that request
   trace-id        a trace already in Jaeger (32 hex characters)
 
@@ -230,7 +231,8 @@ Options:
   -H, --header 'Name: value'  extra request header, e.g. a Cookie for logged-in pages
   --repeat=N                  request the page N times and report the median run;
                               a cold first run (slower, more queries) is left out
-  --json                      machine-readable output (for scripts and AI agents)
+  --json                      machine-readable output (for scripts and AI agents);
+                              with --repeat it holds the median run and all runs
   --full                      do not truncate SQL
   --top=N                     rows per list (default 10)
   --min-repeat=N              repeats before a statement counts as N+1 (default 10)

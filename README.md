@@ -173,6 +173,13 @@ requests the page N times and reports the run with the median duration, with
 the spread on a `Runs` line. A first run that is clearly slower or runs more
 queries than the rest is marked cold and left out.
 
+`--repeat` and `--json` go together in one call: the JSON then holds the
+median run, plus a `runs` block with every run. Every report says which trace
+it covers, on a `covers` line and in the JSON field of that name. A plain
+`ddev apm analyze` right after a `--repeat` picks the most recent trace, which
+is the last run and not the median one. To get the median run again, pass the
+trace ID the report printed.
+
 ```bash
 ddev apm analyze /products --repeat=5 --json > before.json
 # make the change

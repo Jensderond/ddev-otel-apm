@@ -756,6 +756,7 @@ function printReport(array $report, array $cfg): void
     $out = [];
     $out[] = sprintf('%s  %s  %s', $r['name'] ?? '(no root span)', $r['status'] !== null ? "→ {$r['status']}" : '', $r['url'] ?? '');
     $out[] = "trace {$report['trace_id']}" . ($report['jaeger_url'] ? "  {$report['jaeger_url']}" : '');
+    $out[] = "covers {$report['covers']}";
     $out[] = '';
     if (isset($report['runs'])) {
         $runs = $report['runs'];
@@ -771,7 +772,8 @@ function printReport(array $report, array $cfg): void
             $line .= sprintf('. Run 1 was cold (%s ms, %d queries) and is left out', $c['duration_ms'], $c['queries']);
         }
         $out[] = $line;
-        $out[] = "        Below: run {$runs['reported_run']}, the median one.";
+        $out[] = "        Below: run {$runs['reported_run']}, the median one. For this same run as JSON, add --json to the command,";
+        $out[] = "        or run: ddev apm analyze {$report['trace_id']} --json";
     }
     $out[] = sprintf(
         'Time    %s ms total: database %s ms (%d%%), outgoing HTTP %s ms, PHP/other %s ms (%d%%)',
@@ -1055,6 +1057,7 @@ if (!$traceIds) {
     }
     $traceIds = [findLatestTraceId($service)];
     $wait = 0;
+    $latest = true;
 }
 foreach ($traceIds as $id) {
     if (!preg_match('/^[0-9a-f]{32}$/', $id)) {
@@ -1065,6 +1068,16 @@ foreach ($traceIds as $id) {
 $cfg = ['full' => $full, 'top' => $top, 'minRepeat' => $minRepeat, 'ui' => $ui, 'service' => $service];
 $reports = array_map(fn ($id) => buildReport($id, $wait, $cfg), $traceIds);
 $report = count($reports) > 1 ? medianReport($reports) : $reports[0];
+// Which trace this is, so two reports of one page are not taken for the same run.
+$covers = match (true) {
+    isset($report['runs']) => sprintf(
+        'run %d of %d, the median one%s', $report['runs']['reported_run'], $report['runs']['count'],
+        $report['runs']['first_run_cold'] ? ' (cold run 1 left out)' : ''
+    ),
+    isset($latest) => 'the most recent trace in Jaeger',
+    default => 'a single run',
+};
+$report = ['trace_id' => $report['trace_id'], 'covers' => $covers] + $report;
 
 if ($json) {
     echo json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE), "\n";
