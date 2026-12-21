@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+#ddev-generated
+## Description: Open the Jaeger tracing UI in your browser
+## Usage: jaeger
+## Example: "ddev jaeger"
+
+host=${DDEV_PRIMARY_URL#*://}
+url="https://${host%%[:/]*}:16687"
+
+if ! docker inspect -f '{{.State.Running}}' "ddev-${DDEV_SITENAME}-jaeger" 2>/dev/null | grep -q true; then
+  echo "Jaeger is not running. Start the project with 'ddev start' (or 'ddev restart' after installing the add-on)." >&2
+  exit 1
+fi
+
+echo "Opening ${url}"
+ddev launch "${url}"

@@ -1,0 +1,70 @@
+#ddev-generated
+# Jaeger v2 config for the otel-apm add-on (based on Jaeger's all-in-one config).
+# - OTLP only (gRPC 4317, HTTP 4318), UI and query API on 16686.
+# - In-memory storage: nothing on disk, empty again after `ddev restart`.
+# - Drops DDEV's healthcheck requests (/phpstatus every second, /ping), which
+#   the PHP distro would otherwise record as a trace each.
+# Remove the #ddev-generated line above to customise this file.
+service:
+  extensions: [jaeger_storage, jaeger_query, healthcheckv2]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [filter/healthchecks, batch]
+      exporters: [jaeger_storage_exporter]
+  telemetry:
+    resource:
+      attributes:
+        - name: service.name
+          value: jaeger
+    logs:
+      level: warn
+    metrics:
+      level: none
+
+extensions:
+  jaeger_query:
+    storage:
+      traces: memstore
+    http:
+      endpoint: 0.0.0.0:16686
+    grpc:
+      endpoint: 0.0.0.0:16685
+    ai:
+      # MCP server for AI agents at /api/ai/mcp/
+      mcp: {}
+
+  jaeger_storage:
+    backends:
+      memstore:
+        memory:
+          # A Craft/Laravel page can produce thousands of spans per trace, so
+          # keep this modest. Override with OTEL_APM_MAX_TRACES in the jaeger
+          # service environment.
+          max_traces: ${env:OTEL_APM_MAX_TRACES:-500}
+
+  healthcheckv2:
+    use_v2: true
+    http:
+      endpoint: 0.0.0.0:13133
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  filter/healthchecks:
+    error_mode: ignore
+    traces:
+      span:
+        - 'attributes["url.path"] == "/phpstatus"'
+        - 'attributes["url.path"] == "/ping"'
+  batch:
+
+exporters:
+  jaeger_storage_exporter:
+    trace_storage: memstore

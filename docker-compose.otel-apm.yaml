@@ -1,0 +1,25 @@
+#ddev-generated
+# Jaeger all-in-one (v2): receives OTLP traces from the web container and serves the UI.
+# Storage is in memory: traces are gone after `ddev restart`, nothing to clean up.
+# Config: .ddev/otel-apm/jaeger.yaml
+services:
+  jaeger:
+    container_name: ddev-${DDEV_SITENAME}-jaeger
+    image: ${OTEL_APM_JAEGER_IMAGE:-jaegertracing/jaeger:2.23.0}
+    restart: "no"
+    command: ["--config=/mnt/ddev_config/otel-apm/jaeger.yaml"]
+    # 4317 = OTLP gRPC, 4318 = OTLP HTTP, 16686 = UI and query API.
+    # Only reachable inside the project network; the UI goes through ddev-router.
+    expose:
+      - "4317"
+      - "4318"
+      - "16686"
+    environment:
+      - VIRTUAL_HOST=$DDEV_HOSTNAME
+      - HTTP_EXPOSE=16686:16686
+      - HTTPS_EXPOSE=16687:16686
+    labels:
+      com.ddev.site-name: ${DDEV_SITENAME}
+      com.ddev.approot: ${DDEV_APPROOT}
+    volumes:
+      - ".:/mnt/ddev_config"

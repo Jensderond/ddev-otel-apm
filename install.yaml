@@ -1,0 +1,41 @@
+name: otel-apm
+
+# Files copied into the project's .ddev directory. Each one starts with
+# #ddev-generated, so DDEV updates and removes it unless you take it over
+# by deleting that line.
+project_files:
+  - docker-compose.otel-apm.yaml
+  - otel-apm/jaeger.yaml
+  - otel-apm/analyze.php
+  - web-build/Dockerfile.otel-apm
+  - commands/host/apm
+  - commands/host/jaeger
+
+# `ddev dotenv set` with add-on scoped files (.ddev/.env.web.<name>) needs v1.24.3+.
+ddev_version_constraint: '>= v1.24.3'
+
+post_install_actions:
+  - |
+    #ddev-description:Write OpenTelemetry settings to .ddev/.env.web.otel-apm
+    set -eu
+    # Keep the current on/off state when the add-on is updated or reinstalled.
+    enabled=$(ddev dotenv get .ddev/.env.web.otel-apm --otel-php-enabled 2>/dev/null || true)
+    ddev dotenv set .ddev/.env.web.otel-apm \
+      --otel-php-enabled="${enabled:-true}" \
+      --otel-service-name="${DDEV_PROJECT}" \
+      --otel-resource-attributes="deployment.environment.name=ddev" \
+      --otel-exporter-otlp-endpoint="http://jaeger:4318" \
+      --otel-exporter-otlp-protocol="http/protobuf" \
+      --otel-traces-exporter="otlp" \
+      --otel-metrics-exporter="none" \
+      --otel-logs-exporter="none" \
+      --otel-php-async-transport-shutdown-timeout="2s"
+  - |
+    #ddev-description:Next step
+    echo "Run 'ddev restart' to build the instrumented web image and start Jaeger, then 'ddev jaeger' to open the UI."
+
+removal_actions:
+  - |
+    #ddev-description:Remove .ddev/.env.web.otel-apm
+    rm -f .env.web.otel-apm
+    rmdir otel-apm 2>/dev/null || true
