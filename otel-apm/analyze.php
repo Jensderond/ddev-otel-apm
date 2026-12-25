@@ -517,6 +517,7 @@ function buildReport(string $traceId, int $wait, array $cfg): array
     $dbIntervals = [];
     $httpIntervals = [];
     $queries = [];
+    $withoutSql = 0;
     $groups = [];
     $http = [];
     $errors = [];
@@ -529,7 +530,11 @@ function buildReport(string $traceId, int $wait, array $cfg): array
             $dbIntervals[] = [$s['start'], $s['end']];
         }
         if ($isQuery($s)) {
-            $raw = $statementOf($s) ?? '(statement not recorded)';
+            $raw = $statementOf($s);
+            if ($raw === null) {
+                $withoutSql++;
+                $raw = '(statement not recorded)';
+            }
             $norm = normalizeSql($raw);
             $queries[] = ['sql' => $raw, 'norm' => $norm, 'ns' => $dur, 'start' => $s['start'], 'end' => $s['end'], 'span' => $s['id']];
             $g = &$groups[$norm];
@@ -758,6 +763,8 @@ function buildReport(string $traceId, int $wait, array $cfg): array
             'spans' => count($spans),
             'queries' => count($queries),
             'distinct_statements' => count($groups),
+            // Older versions of the add-on lost the SQL of some, see web-build/Dockerfile.otel-apm.
+            'queries_without_sql' => $withoutSql,
             'schema_queries' => array_sum(array_column($schemaGroups, 'count')),
             'schema_ms' => ms(array_sum(array_column($schemaGroups, 'ns'))),
             'db_ms' => ms($dbNs),
@@ -901,6 +908,10 @@ function printReport(array $report, array $cfg): void
         $sum['http_calls'], $sum['spans'], $sum['errors'],
         $sum['dev_only_errors'] ? " (+{$sum['dev_only_errors']} dev-only)" : ''
     );
+    if ($sum['queries_without_sql']) {
+        $out[] = sprintf('        The SQL of %d queries is missing in this trace, so statements can have run more often than shown', $sum['queries_without_sql']);
+        $out[] = "        below. Older versions of this add-on lost it: update the add-on, run 'ddev restart' and load the page again.";
+    }
 
     $out[] = '';
     if ($candidates) {

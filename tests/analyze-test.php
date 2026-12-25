@@ -111,6 +111,19 @@ function request(string $id, bool $insights): string
     return $trace->save();
 }
 
+/** A statement that is prepared once and run 40 times. Older versions of the add-on lost the link to the prepare after a while. */
+function preparedOnce(string $id, int $withSql): string
+{
+    $trace = new Trace($id);
+    $root = $trace->span('GET /', 0, 100, ['http.request.method' => 'GET'], '', 2);
+    $prepare = $trace->span('PDO::prepare', 1, 1.1, ['db.system.name' => 'mysql', 'db.query.text' => 'select * from `tags` where `id` = ?'], $root, 3);
+    for ($i = 0; $i < 40; $i++) {
+        $trace->span('PDOStatement::execute', 2 + $i, 2.5 + $i, ['db.system.name' => 'mysql'], $root, 3, $i < $withSql ? [$prepare] : []);
+    }
+
+    return $trace->save();
+}
+
 /** @return array{string, int} output, exit code */
 function analyze(array $arguments, string $input = ''): array
 {
@@ -197,6 +210,19 @@ same('files: outside a template', null, $on['files']['top_paths'][1]['template']
 check('text: template', (bool) preg_match('/200\.0 ms +1× +page \(60\.1 ms of that in queries\)/', $text), $text);
 check('text: templates that were not measured', str_contains($text, '7 more, rendered in a PHP Fiber or with stream(), are not measured. If a template above started one, their time is part of its time'), $text);
 check('text: files', str_contains($text, 'File lookups: 230 in 3.2 ms (220 checks, 4 directory lists, 6 reads) on 12 paths'), $text);
+
+// --- queries without their SQL, in a trace of an older version
+$loops = fn (array $report) => array_column($report['n_plus_one_candidates'], 'count', 'statement');
+$new = preparedOnce(str_repeat('d', 32), 40);
+$old = preparedOnce(str_repeat('e', 32), 25);
+$report = json_decode(analyze(["--trace={$new}", '--json'])[0], true);
+same('prepared once: one loop', [['select * from `tags` where `id` = ?' => 40], 0], [$loops($report), $report['summary']['queries_without_sql']]);
+check('prepared once: nothing about missing SQL', !str_contains(analyze(["--trace={$new}"])[0], 'is missing'));
+$report = json_decode(analyze(["--trace={$old}", '--json'])[0], true);
+same('older trace: all queries count', [40, 15], [$report['summary']['queries'], $report['summary']['queries_without_sql']]);
+same('older trace: loops', ['select * from `tags` where `id` = ?' => 25, '(statement not recorded)' => 15], $loops($report));
+[$text] = analyze(["--trace={$old}"]);
+check('older trace: says what is missing', str_contains($text, 'The SQL of 15 queries is missing in this trace'), $text);
 
 // --- compare, also with a report from before templates and files existed
 $before = $off;

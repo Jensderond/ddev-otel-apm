@@ -79,6 +79,16 @@ host_state() {
   if [ "${tracing}" != true ]; then echo nothing; elif [ "${insights}" = /mnt/ddev_config/otel-apm/insights.php ]; then echo insights; else echo tracing; fi
 }
 
+# The loops that analyze finds in a page with one loop of 1500 queries, such as "1500", and how many queries lost their SQL.
+loops() {
+  # docker exec, because ddev exec does not pass piped input on.
+  ddev apm analyze '/?queries' --json 2>/dev/null </dev/null | docker exec -i "ddev-${name}-web" php -r '
+    $r = json_decode(stream_get_contents(STDIN), true);
+    $counts = array_column($r["n_plus_one_candidates"], "count");
+    rsort($counts);
+    echo implode("+", $counts), " ", $r["summary"]["queries_without_sql"];'
+}
+
 expect() { # <what> <state>
   check "$1: recorded" "$2" "$(recorded)"
   check "$1: host file" "$2" "$(host_state)"
@@ -97,6 +107,13 @@ for ($i = 0; $i < 11; $i++) {
     file_exists(__DIR__ . '/none');
 }
 is_file(new SplFileInfo(__FILE__));
+// One statement, prepared once and run so often that its prepare is sent long before the last run.
+if (isset($_GET['queries'])) {
+    $statement = (new PDO('sqlite::memory:'))->prepare('select 1 where 1 = ?');
+    for ($i = 0; $i < 1500; $i++) {
+        $statement->execute([$i]);
+    }
+}
 // Busy, not asleep: a signal ends a sleep early.
 for ($until = microtime(true) + (float) ($_GET['busy'] ?? 0); microtime(true) < $until;) {
     md5('x');
@@ -113,6 +130,7 @@ quiet ddev restart -y
 test_switch() {
   check "the page works" fpm-fcgi "$(curl -sk "${url}/")"
   expect "after install" tracing
+  check "after install: one loop, with its SQL" "1500 0" "$(loops)"
   quiet ddev apm insights on
   expect "insights on" insights
   report=$(ddev apm analyze / 2>/dev/null)
@@ -195,6 +213,11 @@ test_copies() {
 }
 
 test_update() {
+  # An installation from before the fix in PDOTracker.php.
+  sed -i.bak 's/-name PDOTracker.php/-name none/' .ddev/web-build/Dockerfile.otel-apm
+  rm .ddev/web-build/Dockerfile.otel-apm.bak
+  quiet ddev restart -y
+  check "older version: loses SQL" "990+510 990" "$(loops)"
   quiet ddev apm insights on
   # An update keeps what the README says you can change.
   quiet ddev dotenv set .ddev/.env.web.otel-apm --otel-service-name=my-shop --otel-php-transaction-url-groups='/product/*'
@@ -221,6 +244,7 @@ test_update() {
   set_endpoint http://otel-apm-jaeger:4318
   quiet ddev restart -y
   expect "insights on after an update" insights
+  check "after an update: one loop, with its SQL" "1500 0" "$(loops)"
 
   # Another project's Jaeger is on the shared network with the name "jaeger" too.
   docker run -d --rm --name "${name}-other" --network ddev_default --network-alias jaeger --entrypoint sleep "$(docker inspect -f '{{.Config.Image}}' "ddev-${name}-web")" 600 >/dev/null

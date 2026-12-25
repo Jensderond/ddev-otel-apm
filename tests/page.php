@@ -43,6 +43,30 @@ if ($scenario === 'files') {
     file_get_contents('data://text/plain,x');
     exit;
 }
+if ($scenario === 'queries') {
+    // More spans than the 512 that are sent at a time, with each way to use a prepared statement.
+    $db = new \PDO('sqlite::memory:');
+    $once = $db->prepare('select 1 as once where 1 = ?');
+    for ($i = 0; $i < 700; $i++) {
+        $once->execute([$i]);
+        $each = $db->prepare('select 2 as each_time where 1 = ?');
+        $each->execute([$i]);
+        $each->fetchAll();
+    }
+    $once->execute([1]);
+    // What is remembered for a statement goes away with the statement.
+    $jobs = static function () use ($db): int {
+        for ($i = 0; $i < 1024; $i++) {
+            $db->prepare('select 3 as gone')->execute();
+        }
+
+        return memory_get_usage();
+    };
+    $jobs();
+    $before = $jobs();
+    fwrite(STDERR, 'RESULT bytes per statement ' . round(($jobs() - $before) / 1024) . "\n");
+    exit;
+}
 if ($scenario === 'paths') {
     for ($i = 0; $i < 3000; $i++) {
         file_exists('/tmp/' . str_repeat('long-name-é-', 40) . $i);

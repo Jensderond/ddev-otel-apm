@@ -11,6 +11,15 @@
 # Only web SAPIs (fpm, apache2) load it: CLI (composer, craft, artisan, drush)
 # stays untraced and fast. 99-otel-apm-toggle.ini is written at runtime by
 # `ddev apm on|off`; ini settings take precedence over the env vars.
+#
+# PDOTracker.php gets a small fix. The span of a prepared statement that runs has
+# no SQL, only a link to the span of its prepare. OpenTelemetry holds what it needs
+# for that link by a weak reference, which is gone once a batch of 512 spans has
+# been sent. A statement that was prepared before and runs after that lost its SQL.
+# Now the statement itself holds it, for as long as it exists.
+# Not solved with OTEL_PHP_INSTRUMENTATION_PDO_DISTRIBUTE_STATEMENT_TO_LINKED_SPANS:
+# that puts the SQL on every span, and batches with much SQL don't fit in the
+# distro's queue, so spans get lost.
 ARG OTEL_PHP_DISTRO_VERSION=0.9.2
 RUN set -eux; \
     arch="$(dpkg --print-architecture)"; \
@@ -27,6 +36,15 @@ RUN set -eux; \
     loader=/opt/opentelemetry/php/distro/opentelemetry_php_distro_loader.so; \
     bootstrap=/opt/opentelemetry/php/distro/php/bootstrap_php_part.php; \
     test -f "${loader}"; test -f "${bootstrap}"; \
+    for f in $(find /opt/opentelemetry -name PDOTracker.php); do \
+        if grep -qF 'preparedStatementToSpanMap[$statement] = WeakReference::create($spanContext);' "${f}" \
+            && grep -qF 'return ($this->preparedStatementToSpanMap[$statement] ?? null)?->get();' "${f}"; then \
+            sed -i -e 's/WeakReference::create(\($spanContext\));/\1;/' \
+                -e 's/return (\($this->preparedStatementToSpanMap\[$statement\] ?? null\))?->get();/return \1;/' "${f}"; \
+        else \
+            echo "otel-apm: ${f} is different in this version, so it is left as it is" >&2; \
+        fi; \
+    done; \
     for v in 8.2 8.3 8.4 8.5 8.6; do \
         if [ -d "/etc/php/${v}/fpm/pool.d" ]; then \
             printf '; Written by the otel-apm add-on: a reload lets running requests finish\n[global]\nprocess_control_timeout = 10s\n' \

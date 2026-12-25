@@ -1,5 +1,5 @@
 <?php
-// Tests otel-apm/insights.php on one PHP version: insights-test.php <php version>
+// Tests otel-apm/insights.php, and what is recorded of queries, on one PHP version: insights-test.php <php version>
 // Every scenario is a separate PHP process with the real extension.
 
 declare(strict_types=1);
@@ -197,9 +197,27 @@ $rows = json_decode($json, true);
 check('paths: valid JSON with at most 50 rows', is_array($rows) && count($rows) <= 50 && count($rows) > 10, is_array($rows) ? count($rows) : $json);
 check('paths: names are cut', strlen($rows[0]['path'] ?? '') <= 210, strlen($rows[0]['path'] ?? ''));
 
+// --- queries: each run of a prepared statement leads to its SQL, also when its prepare was sent long ago
+$page = page('queries', insights: false);
+$sql = [];
+foreach ($page['spans'] as $span) {
+    $sql[$span['context']['span_id']] = $span['attributes']['db.query.text'] ?? null;
+}
+$ran = [];
+foreach ($page['spans'] as $span) {
+    if ($span['name'] === 'PDOStatement::execute') {
+        $text = $sql[$span['links'][0]['context']['span_id'] ?? ''] ?? 'lost';
+        $ran[$text] = ($ran[$text] ?? 0) + 1;
+    }
+}
+ksort($ran);
+same('queries: runs per statement', ['select 1 as once where 1 = ?' => 701, 'select 2 as each_time where 1 = ?' => 700, 'select 3 as gone' => 3072], $ran);
+check('queries: nothing stays in memory', abs($page['results']['bytes per statement'] ?? INF) < 20, $page['results']);
+same('queries: no PHP warnings in the page', '', $page['stderr']);
+
 // --- switched off: nothing is recorded
 $page = page('page', 'twig-3.32.1', insights: false);
 check('off: the page is traced', count($page['spans']) === 1, count($page['spans']));
 same('off: no insights', [], $page['root']);
 
-finish("insights on PHP {$version}");
+finish("insights and queries on PHP {$version}");

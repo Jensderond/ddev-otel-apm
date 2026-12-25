@@ -112,6 +112,10 @@ How to read it:
   the query time, because PHP work in the loop that isn't about the query
   stays. Expect a result nearer the query time when each iteration also renders
   something.
+- **"The SQL of … queries is missing"** or `(statement not recorded)`: older versions of
+  this add-on lost the SQL of some queries on pages with many. One loop then shows up as two,
+  each with too few runs. [Update the add-on](#configuration), run `ddev restart` and load the
+  page again.
 - **Same loop as #n**: statements that repeat about as often over the same
   stretch belong to one loop, so one fix handles them all. Their times cover
   the same stretch, so don't add them up: **All loops together** counts each
@@ -302,8 +306,8 @@ for the raw trace. SQL is shortened to 300 characters, with the filter in a
 separate `where` field. `--full` keeps it whole. A Craft page trace has
 thousands of spans, too many for Jaeger's MCP tools: they return 20 spans at a
 time and can't count or group. In `summary`, `errors` leaves out
-the dev-only ones (`dev_only_errors`), and `schema_queries` counts the schema
-lookups. Each candidate has `loop_ms` (the time on its line) and `window_ms`
+the dev-only ones (`dev_only_errors`), `schema_queries` counts the schema
+lookups, and `queries_without_sql` those whose SQL is missing: above 0, the counts of loops are too low. Each candidate has `loop_ms` (the time on its line) and `window_ms`
 (first to last run, pauses included). `templates` and `files` hold the sections with those names. Each has `measured`; when
 that is `false` there is nothing else in it, and `templates`, `template_ms`, `file_lookups`
 and `file_ms` in `summary` are `null`. `php_time` holds the PHP/other section:
@@ -347,8 +351,8 @@ ddev dotenv set .ddev/.env.web.otel-apm --otel-php-transaction-url-groups='/prod
 
 All options: [distro configuration reference](https://github.com/open-telemetry/opentelemetry-php-distro/blob/main/docs/reference/configuration.md).
 
-- **Updates:** `ddev add-on get` again keeps the values in `.ddev/.env.web.otel-apm` and only adds
-  what is missing.
+- **Updates:** `ddev add-on get` again, then `ddev restart`. That keeps the values in
+  `.ddev/.env.web.otel-apm` and only adds what is missing.
 - **Address of Jaeger:** `OTEL_EXPORTER_OTLP_ENDPOINT` is `http://otel-apm-jaeger:4318`. That name
   only exists inside the project and always means its own Jaeger, so the file can be shared,
   copied to another checkout and kept when you rename the project. An update puts it back in
@@ -402,6 +406,34 @@ until the next `ddev restart`: right after installing, and after changing it by 
 `ddev dotenv set`. Take the file as settings, not as local state: if your team commits it,
 switching shows up as a change in git. If you load insights from a bootstrap file of your own,
 only the trace shows that they are on.
+
+### Queries and their SQL
+
+A `PDOStatement::execute` span doesn't have the SQL itself. It links to the `PDO::prepare` span
+that does. OpenTelemetry forgets that link after every 512 spans, so a statement that is prepared
+once and run 1,500 times lost its SQL for 1,245 of them. With PDO, Laravel and Yii or Craft it also
+happened to single queries, wherever a batch ended between the prepare and the run. MySQLi keeps
+the SQL on every span and never had this.
+
+The add-on corrects this in OpenTelemetry's PDO code (`PDOTracker.php`) when it builds the web image
+(`web-build/Dockerfile.otel-apm`). If you took that file over by deleting its first line, an update
+leaves it alone: copy the part about `PDOTracker.php` from the add-on yourself.
+
+Don't turn on `OTEL_PHP_INSTRUMENTATION_PDO_DISTRIBUTE_STATEMENT_TO_LINKED_SPANS` instead. It
+puts the SQL on every span, and a page with many long queries then loses spans: the distro has a
+queue of 400 KB between PHP and the process that sends them, and drops what doesn't fit.
+
+| 1,500 and 5,000 queries, SQL as a CMS makes it | Time per page | Trace of 1,500 | Jaeger, 100 traces | Spans that arrive |
+|---|---|---|---|---|
+| Without the fix | 116 and 365 ms | 3.0 MB | 524 MB | all |
+| With the fix | 116 and 361 ms | 3.0 MB | 527 MB | all |
+| With that setting | 115 and 361 ms | 4.6 MB | not measured | 24% to 100% |
+| With that setting, in batches of 128 | 117 and 365 ms | 4.6 MB | 790 MB | all |
+
+Medians of 60 and 40 requests, alternating, on an M-series Mac that was doing other work too. The
+same setup measured twice also differed by 1 to 2%, so the times are the same. Several heavy pages at the
+same moment can still fill that queue, with or without the fix: a batch of 512 spans is then
+missing. Analyze such pages one at a time.
 
 ## Recorded data
 
