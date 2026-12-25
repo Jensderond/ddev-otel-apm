@@ -24,6 +24,8 @@ service:
 
 extensions:
   jaeger_query:
+    # Or Jaeger stores a trace of every question it is asked, which pushes out yours.
+    enable_tracing: false
     storage:
       traces: memstore
     http:
