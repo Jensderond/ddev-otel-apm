@@ -51,6 +51,7 @@ ddev apm
 ```text
 Tracing now:        on
 After ddev restart: on
+Template insights:  off
 PHP extension:      loaded (PHP 8.4)
 Jaeger:             running - https://my-shop.ddev.site:16687
 ```
@@ -113,7 +114,7 @@ The add-on added only new files. It changed nothing that existed:
 .ddev/commands/host/apm
 .ddev/commands/host/jaeger
 .ddev/docker-compose.otel-apm.yaml
-.ddev/otel-apm/            (jaeger.yaml, analyze.php)
+.ddev/otel-apm/            (jaeger.yaml, analyze.php, insights.php)
 .ddev/web-build/Dockerfile.otel-apm
 ```
 

@@ -4,7 +4,7 @@
 # - In-memory storage: nothing on disk, empty again after `ddev restart`.
 # - Drops DDEV's healthcheck requests (/phpstatus every second, /ping), which
 #   the PHP distro would otherwise record as a trace each.
-# Remove the #ddev-generated line above to customise this file.
+# To customise this file, delete its first line: updates and removal then leave it alone.
 service:
   extensions: [jaeger_storage, jaeger_query, healthcheckv2]
   pipelines:
@@ -38,10 +38,10 @@ extensions:
     backends:
       memstore:
         memory:
-          # A Craft/Laravel page can produce thousands of spans per trace, so
-          # keep this modest. Override with OTEL_APM_MAX_TRACES in the jaeger
-          # service environment.
-          max_traces: ${env:OTEL_APM_MAX_TRACES:-500}
+          # A page of 3,000 spans takes about 3.5 MB here. 100 of them level off
+          # at 400 MB of memory, 500 at 1.9 GB. Override with OTEL_APM_MAX_TRACES
+          # in the jaeger service environment.
+          max_traces: ${env:OTEL_APM_MAX_TRACES:-100}
 
   healthcheckv2:
     use_v2: true

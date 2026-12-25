@@ -14,7 +14,8 @@ declare(strict_types=1);
 
 ini_set('memory_limit', '1G');
 
-const JAEGER = 'http://jaeger:16686';
+// The container's own name: "jaeger" is also the name of the Jaeger of every other running project.
+define('JAEGER', 'http://' . (getenv('DDEV_SITENAME') ? 'ddev-' . getenv('DDEV_SITENAME') . '-jaeger' : 'jaeger') . ':16686');
 
 $opts = getopt('', ['trace:', 'latest', 'wait:', 'json', 'full', 'top:', 'min-repeat:', 'ui:', 'service:', 'compare']);
 $json = isset($opts['json']);
@@ -34,15 +35,22 @@ function fail(string $message, int $code = 1): never
 function fetchJson(string $url): ?array
 {
     $ctx = stream_context_create(['http' => ['timeout' => 10, 'ignore_errors' => true]]);
-    $body = @file_get_contents($url, false, $ctx);
-    if ($body === false) {
-        fail("Jaeger is not reachable at " . JAEGER . ". Is the jaeger service running? (ddev apm)");
-    }
-    $status = 0;
-    foreach ($http_response_header ?? [] as $h) {
-        if (preg_match('#^HTTP/\S+\s+(\d{3})#', $h, $m)) {
-            $status = (int) $m[1];
+    // Jaeger can answer 500 for a trace whose spans are coming in at that moment. The next try works.
+    for ($try = 1; $try <= 5; $try++) {
+        $body = @file_get_contents($url, false, $ctx);
+        if ($body === false) {
+            fail("Jaeger is not reachable at " . JAEGER . ". Is the jaeger service running? (ddev apm)");
         }
+        $status = 0;
+        foreach ($http_response_header ?? [] as $h) {
+            if (preg_match('#^HTTP/\S+\s+(\d{3})#', $h, $m)) {
+                $status = (int) $m[1];
+            }
+        }
+        if ($status < 500) {
+            break;
+        }
+        usleep(300_000);
     }
     if ($status === 404) {
         return null;
@@ -348,6 +356,83 @@ function twigTemplates(array $spans): array
     return $map;
 }
 
+/** A span that insights.php made for a template. */
+function isTemplateSpan(array $span): bool
+{
+    return isset($span['attrs']['template.name'], $span['attrs']['template.self_ms']);
+}
+
+/** @return list<array> the rows of a JSON attribute */
+function jsonRows(mixed $json): array
+{
+    $rows = is_string($json) ? json_decode($json, true) : null;
+
+    return is_array($rows) ? $rows : [];
+}
+
+/**
+ * Templates and file lookups, as recorded by insights.php ('ddev apm insights on').
+ * The totals are on the root span, and are exact. The time between a
+ * template span's start and end is not used: a block of a page runs during its
+ * layout, and frequent templates share a span.
+ *
+ * @param array<string, list<array{int,int}>> $queryTimes template => its own queries
+ * @return array{array, array} templates, files. 'measured' is false when not recorded, which is not the same as 0
+ */
+function insights(array $root, array $queryTimes, int $top): array
+{
+    // Only those of the root: a call to another traced site puts the totals of that request in this trace too.
+    $totals = $root['attrs'] ?? [];
+    $parts = explode(',', (string) ($totals['insights.parts'] ?? ''));
+
+    $templates = ['measured' => false];
+    if (in_array('templates', $parts, true)) {
+        $rows = jsonRows($totals['template.summary'] ?? null);
+        $templates = [
+            'measured' => true,
+            'renders' => (int) ($totals['template.count'] ?? 0),
+            'distinct' => (int) ($totals['template.summary_total'] ?? count($rows)),
+            // Not the sum of the rows: those are limited.
+            'self_ms' => round((float) ($totals['template.total_ms'] ?? 0), 1),
+            'unmeasured' => (int) ($totals['template.unmeasured'] ?? 0),
+            'list' => array_map(fn (array $t) => [
+                'template' => $t['name'],
+                'path' => ($t['path'] ?? '') !== '' ? $t['path'] : null,
+                'engine' => $t['engine'],
+                'kind' => $t['kind'],
+                'count' => (int) $t['count'],
+                'self_ms' => round((float) $t['self_ms'], 1),
+                'query_ms' => ms(unionNs($queryTimes["{$t['engine']} {$t['kind']} {$t['name']}"] ?? [])),
+                'file_lookups' => (int) $t['files'],
+                'file_ms' => round((float) $t['files_ms'], 1),
+            ], array_slice($rows, 0, $top)),
+        ];
+    }
+
+    $files = ['measured' => false];
+    if (in_array('files', $parts, true)) {
+        $files = [
+            'measured' => true,
+            'count' => (int) ($totals['file.count'] ?? 0),
+            'ms' => round((float) ($totals['file.ms'] ?? 0), 1),
+            'checks' => (int) ($totals['file.check_count'] ?? 0),
+            'lists' => (int) ($totals['file.list_count'] ?? 0),
+            'reads' => (int) ($totals['file.read_count'] ?? 0),
+            'distinct_paths' => (int) ($totals['file.path_count'] ?? 0),
+            'functions' => (object) jsonRows($totals['file.functions'] ?? null),
+            'top_paths' => array_map(fn (array $f) => [
+                'path' => $f['path'],
+                'count' => (int) $f['count'],
+                'ms' => round((float) $f['ms'], 1),
+                'functions' => (object) $f['functions'],
+                'template' => $f['template'] ?? null,
+            ], array_slice(jsonRows($totals['file.top_paths'] ?? null), 0, $top)),
+        ];
+    }
+
+    return [$templates, $files];
+}
+
 function median(array $values): float|int
 {
     sort($values);
@@ -372,6 +457,28 @@ function buildReport(string $traceId, int $wait, array $cfg): array
     $children = [];
     foreach ($spans as $s) {
         $byId[$s['id']] = $s;
+    }
+    $isDb = fn (array $s) => isset($s['attrs']['db.system.name']) || isset($s['attrs']['db.system']);
+    // Template spans have a section of their own. Everything else is reported as if
+    // they were not there, so a request gives the same figures with and without them.
+    $queryTimes = [];
+    foreach ($spans as $s) {
+        if (isTemplateSpan($s)) {
+            continue;
+        }
+        if ($isDb($s)) {
+            // The template that ran it. There can be other spans in between, such as Eloquent's.
+            $up = $byId[$s['parent']] ?? null;
+            while ($up && !isTemplateSpan($up)) {
+                $up = $byId[$up['parent']] ?? null;
+            }
+            if ($up) {
+                $queryTimes["{$up['attrs']['template.engine']} {$up['attrs']['template.kind']} {$up['attrs']['template.name']}"][] = [$s['start'], $s['end']];
+            }
+        }
+        while (isset($byId[$s['parent']]) && isTemplateSpan($byId[$s['parent']])) {
+            $s['parent'] = $byId[$s['parent']]['parent'];
+        }
         $children[$s['parent']][] = [$s['start'], $s['end']];
     }
 
@@ -389,7 +496,6 @@ function buildReport(string $traceId, int $wait, array $cfg): array
     $reqEnd = $root ? $root['end'] : $traceEnd;
     $duration = max(1, $reqEnd - $reqStart);
 
-    $isDb = fn (array $s) => isset($s['attrs']['db.system.name']) || isset($s['attrs']['db.system']);
     $isQuery = fn (array $s) => $isDb($s) && preg_match('/(execute|query|exec)$/i', $s['name']);
     $statementOf = function (array $s) use ($byId): ?string {
         $text = $s['attrs']['db.query.text'] ?? $s['attrs']['db.statement'] ?? null;
@@ -455,7 +561,7 @@ function buildReport(string $traceId, int $wait, array $cfg): array
                 $h['statuses'][(string) $st] = true;
             }
             unset($h);
-        } elseif (!$isDb($s) && $s !== $root) {
+        } elseif (!$isDb($s) && $s !== $root && !isTemplateSpan($s)) {
             // Any other span is PHP code: sampled stack spans (inferred spans) or manual ones.
             $self = max(0, $dur - unionNs($children[$s['id']] ?? []));
             $p = &$phpSpans[$s['name']];
@@ -634,6 +740,8 @@ function buildReport(string $traceId, int $wait, array $cfg): array
         $statementCounts[substr(md5($g['statement']), 0, 8)] = $g['count'];
     }
 
+    [$templates, $files] = insights($root ?? [], $queryTimes, $top);
+
     return [
         'trace_id' => $traceId,
         'jaeger_url' => $ui ? "{$ui}/trace/{$traceId}" : null,
@@ -662,6 +770,11 @@ function buildReport(string $traceId, int $wait, array $cfg): array
             'n_plus_one_pct' => pct($loopNs, $duration),
             'errors' => count($errors) - $devErrors,
             'dev_only_errors' => $devErrors,
+            // null: not measured.
+            'templates' => $templates['renders'] ?? null,
+            'template_ms' => $templates['self_ms'] ?? null,
+            'file_lookups' => $files['count'] ?? null,
+            'file_ms' => $files['ms'] ?? null,
         ],
         'n_plus_one_candidates' => $candidates,
         'php_time' => [
@@ -676,6 +789,8 @@ function buildReport(string $traceId, int $wait, array $cfg): array
                 'total_ms' => ms($p['total']),
             ], array_slice($phpList, 0, $top)),
         ],
+        'templates' => $templates,
+        'files' => $files,
         'most_repeated' => array_map($fmtGroup, array_slice($byCount, 0, $top)),
         'most_time' => array_map($fmtGroup, array_slice($byTime, 0, $top)),
         'slowest_queries' => array_map(fn ($q) => [
@@ -844,6 +959,39 @@ function printReport(array $report, array $cfg): void
         }
     }
 
+    $templates = $report['templates'];
+    $files = $report['files'];
+    $out[] = '';
+    if ($templates['measured']) {
+        $out[] = sprintf('Templates: %d renders of %d templates, %s ms. Exact time of each, without the templates it renders', $templates['renders'], $templates['distinct'], $templates['self_ms']);
+        foreach ($templates['list'] as $t) {
+            $out[] = sprintf(
+                '  %8.1f ms  %5d×  %s%s%s', $t['self_ms'], $t['count'], $t['template'],
+                $t['kind'] === 'render' ? '' : " [{$t['kind']}]",
+                $t['query_ms'] > 0 ? " ({$t['query_ms']} ms of that in queries)" : ''
+            );
+        }
+        if ($templates['unmeasured'] > 0) {
+            $out[] = "  {$templates['unmeasured']} more, rendered in a PHP Fiber or with stream(), are not measured. If a template above started one, their time is part of its time";
+        }
+    }
+    if ($files['measured']) {
+        $out[] = sprintf(
+            'File lookups: %d in %s ms (%d checks, %d directory lists, %d reads) on %d paths. Not include, require or the autoloader',
+            $files['count'], $files['ms'], $files['checks'], $files['lists'], $files['reads'], $files['distinct_paths']
+        );
+        foreach ($files['top_paths'] as $f) {
+            $out[] = sprintf(
+                '  %8.1f ms  %5d×  %s  %s%s', $f['ms'], $f['count'], $f['path'], implode(', ', array_keys((array) $f['functions'])),
+                $f['template'] !== null ? "  mostly from {$f['template']}" : ''
+            );
+        }
+    }
+    $missing = array_keys(array_filter(['templates' => !$templates['measured'], 'file lookups' => !$files['measured']]));
+    if ($missing) {
+        $out[] = ucfirst(implode(' and ', $missing)) . ': not measured. To record them: ddev apm insights on';
+    }
+
     $section = function (string $title, array $rows, callable $line) use (&$out) {
         if (!$rows) {
             return;
@@ -886,6 +1034,7 @@ function compareReports(array $a, array $b, bool $json): void
         'duration_ms' => 'Duration ms', 'without_http_ms' => '  without outgoing HTTP', 'db_ms' => 'Database ms', 'other_ms' => 'PHP/other ms', 'http_ms' => 'Outgoing HTTP ms',
         'n_plus_one_ms' => 'N+1 loops ms', 'queries' => 'Queries', 'distinct_statements' => 'Distinct statements',
         'schema_queries' => 'Schema lookups', 'http_calls' => 'HTTP calls', 'errors' => 'Errors',
+        'templates' => 'Template renders', 'template_ms' => 'Templates ms', 'file_lookups' => 'File lookups',
     ];
     // Reports from before this field existed.
     foreach ([&$a, &$b] as &$rep) {
@@ -945,6 +1094,9 @@ function compareReports(array $a, array $b, bool $json): void
     $notes = [];
     if (($a['request']['url'] ?? null) !== ($b['request']['url'] ?? null)) {
         $notes[] = 'The two reports are for different URLs.';
+    }
+    if (isset($a['summary']['template_ms']) !== isset($b['summary']['template_ms']) || isset($a['summary']['file_lookups']) !== isset($b['summary']['file_lookups'])) {
+        $notes[] = "Templates and file lookups were measured on one side only ('-' is not measured, not 0). Measuring them takes time, so the durations do not compare well.";
     }
     $ra = $a['runs'] ?? null;
     $rb = $b['runs'] ?? null;

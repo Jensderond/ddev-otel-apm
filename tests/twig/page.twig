@@ -1,0 +1,19 @@
+{% extends "layout.twig" %}
+{% use "blocks.twig" %}
+{% import "macros.twig" as m %}
+{% import _self as own %}
+{% macro mine() %}{{ wait(7) }}{% endmacro %}
+{% block head %}{{ wait(9) }}{{ parent() }}{% endblock %}
+{% block content %}
+{{ wait(20) }}
+{% include "a.twig" %}
+{% for i in 1..2 %}{% include "b.twig" %}{% endfor %}
+{% embed "card.twig" %}{% block body %}{{ wait(8) }}{% endblock %}{% endembed %}
+{{ m.button('x') }}{{ m.button('y') }}{{ m.button('z') }}
+{{ own.mine() }}
+{% set captured %}{{ wait(8) }}{% include "b.twig" %}{% endset %}{{ captured }}
+{{ block('shared') }}
+{{ include("a.twig") }}
+{% include "tree.twig" with {depth: 3} %}
+{{ attempt("throw-outer.twig") }}{% include "b.twig" %}
+{% endblock %}

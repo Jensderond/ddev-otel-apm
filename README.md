@@ -1,7 +1,7 @@
 # ddev-otel-apm
 
-Local APM for any DDEV PHP project: request traces, every SQL query and outgoing
-HTTP call, viewed in [Jaeger](https://www.jaegertracing.io/). No code changes and
+Local APM for any DDEV PHP project: request traces, every SQL query, outgoing
+HTTP call and rendered template, and the number of file lookups, viewed in [Jaeger](https://www.jaegertracing.io/). No code changes and
 no `composer require`.
 
 - **Instrumentation:** the [OpenTelemetry PHP Distro](https://github.com/open-telemetry/opentelemetry-php-distro)
@@ -9,6 +9,9 @@ no `composer require`.
   PostgreSQL and cURL, and sends spans in the background.
 - **Backend:** Jaeger v2 all-in-one with in-memory storage: no database, nothing
   on disk, empty again after `ddev restart`.
+- **Templates and files:** the exact time of every Twig and Blade template, and the
+  number of file checks and reads. Off by default, because measuring takes time:
+  `ddev apm insights on`.
 - **Switch:** `ddev apm off` removes the overhead without a rebuild.
 
 ## Requirements
@@ -42,6 +45,7 @@ example with the checks to run first and what to commit.
 | `ddev apm` | Shows whether tracing is on now and after a restart, whether the extension is loaded, and the Jaeger URL |
 | `ddev apm off` | Stops tracing right away (php-fpm reload, no rebuild) and remembers it across restarts |
 | `ddev apm on` | Turns tracing back on |
+| `ddev apm insights on\|off` | Also records templates and file lookups. Right away, and remembered across restarts. See [Templates and file lookups](#templates-and-file-lookups) |
 | `ddev apm analyze [/path \| URL \| trace-id]` | Summarises one request: DB vs PHP time, N+1 candidates, repeated and slow queries, HTTP calls, errors. See below |
 | `ddev apm compare BEFORE AFTER` | Shows what changed between two analyses of a page. See below |
 
@@ -122,7 +126,8 @@ How to read it:
 - **PHP/other time** shows where in the request the PHP time sits: the longest
   stretches without any query, each with the statement that ran just before
   it. The trace only has spans for queries and HTTP calls, so by default it
-  can't say which PHP code used that time. See
+  can't say which PHP code used that time. For templates, turn on
+  [insights](#templates-and-file-lookups); for other code, see
   [Which PHP code uses the time](#which-php-code-uses-the-time).
 - Statements are grouped with their values replaced by `?`. The distro doesn't
   record bound parameter values. "Identical SQL every time" means the exact same
@@ -130,6 +135,69 @@ How to read it:
 - The SQL tells you *what* repeats, not *where* in the code. Search the code
   for the table names, or open the trace in Jaeger (link at the top) to see
   what runs around the loop.
+
+### Templates and file lookups
+
+```bash
+ddev apm insights on     # no restart needed
+ddev apm analyze /products
+```
+
+The report then has two more sections (example):
+
+```text
+Templates: 94 renders of 6 templates, 218.8 ms. Exact time of each, without the templates it renders
+      87.1 ms      1×  lab.everything
+      70.4 ms      1×  lab.partials.sidebar
+      39.5 ms     60×  lab.partials.post (21 ms of that in queries)
+File lookups: 430 in 4.1 ms (428 checks, 1 directory lists, 1 reads) on 41 paths. Not include, require or the autoloader
+       2.9 ms    250×  storage/lab/missing.txt  file_exists  mostly from lab.everything
+```
+
+Time in queries is counted like the database time at the top of the report: preparing
+and fetching included. With insights off the report says `not measured`, never 0.
+
+**What is measured**
+
+- **Twig 3** (tested with 3.0 to 3.32, on PHP 8.2 to 8.6): every template, include,
+  embed and layout, macros and blocks. A block counts for the template that
+  defines it, also when a parent layout calls it.
+- **Blade**: every view, include, layout and component: class based, inline,
+  anonymous and dynamic. What you put in a slot counts for the view you wrote it in.
+- **File checks and reads**: `file_exists`, `is_file`, `is_dir`, `is_link`,
+  `is_readable`, `is_writable`, `is_executable`, `stat`, `lstat`, `realpath`, the
+  `file…` functions (`filemtime`, `filesize` and so on), `scandir`, `glob`,
+  `opendir`, `dir`, `fopen`, `file_get_contents`, `file`, `readfile` and
+  `parse_ini_file`. Only the totals are kept, not each call.
+
+**What is not**
+
+- Files loaded with `include` or `require`, so also what the autoloader loads.
+- `SplFileInfo`, `DirectoryIterator` and what is built on them, such as Symfony Finder.
+- Writing, deleting and creating files, and streams that aren't files (`php://`, `https://`).
+- Templates rendered inside a PHP Fiber, or with Twig's `stream()` and `streamBlock()`. Other
+  code can run halfway through those without a hook showing it, so their time can't be
+  exact. The report says how many there were. When a measured template starts such a Fiber or
+  reads such a stream, everything that runs in it counts for that template: time, queries and
+  file lookups. Its time is then too high, and not exact. (OpenTelemetry itself gives a PHP warning for a
+  query or cURL call inside a Fiber. That comes with tracing, also with insights off.)
+- Other template engines. A plain PHP view in Laravel is measured, with engine `php`.
+
+A template's time includes its own queries and file lookups, and the first time also
+loading the PHP classes it needs.
+
+**What it costs**, on top of tracing itself:
+
+| Page | Tracing off | Tracing on | Insights add |
+|---|---|---|---|
+| A Craft homepage: 646 templates, 1,499 queries, 3,186 lookups | 492 ms | 644 ms | +21 ms (+3.2%) |
+| Made to be heavy: 722 templates, 1,286 queries, 2,650 lookups | 59 ms | 160 ms | +10 ms (+6.4%) |
+| 62 templates, 66 queries | 8.3 ms | 16.3 ms | +0.5 ms (+2.8%) |
+| 42 templates, 5 queries | 3.3 ms | 6.3 ms | +0.3 ms (+4.4%) |
+
+Medians of 32 to 100 requests per column, alternating, on an M-series Mac that was doing other
+work too. The last column is the median difference between paired requests.
+[Recorded data](#recorded-data) describes what ends up in the trace.
 
 ### Which PHP code uses the time
 
@@ -236,11 +304,14 @@ thousands of spans, too many for Jaeger's MCP tools: they return 20 spans at a
 time and can't count or group. In `summary`, `errors` leaves out
 the dev-only ones (`dev_only_errors`), and `schema_queries` counts the schema
 lookups. Each candidate has `loop_ms` (the time on its line) and `window_ms`
-(first to last run, pauses included). `php_time` holds the PHP/other section:
+(first to last run, pauses included). `templates` and `files` hold the sections with those names. Each has `measured`; when
+that is `false` there is nothing else in it, and `templates`, `template_ms`, `file_lookups`
+and `file_ms` in `summary` are `null`. `php_time` holds the PHP/other section:
 `quiet_stretches` (each with `ms`, `at_ms`, and the `after_statement` and
 `before_statement` around it), `quiet_ms` and `between_queries_ms`, and
 `spans`. That list is empty unless inferred spans are on; then each entry has
-`span`, `self_ms`, `total_ms`, `count` and, for Twig, `template`. To check a fix, save the JSON before and
+`span`, `self_ms`, `total_ms`, `count` and, for Twig, `template`. Templates from
+insights are not in that list. To check a fix, save the JSON before and
 after with `--repeat=5` and run `ddev apm compare`.
 
 ## Finding N+1 queries in the Jaeger UI
@@ -276,14 +347,21 @@ ddev dotenv set .ddev/.env.web.otel-apm --otel-php-transaction-url-groups='/prod
 
 All options: [distro configuration reference](https://github.com/open-telemetry/opentelemetry-php-distro/blob/main/docs/reference/configuration.md).
 
+- **Updates:** `ddev add-on get` again keeps the values in `.ddev/.env.web.otel-apm` and only adds
+  what is missing.
+- **Address of Jaeger:** `OTEL_EXPORTER_OTLP_ENDPOINT` is `http://otel-apm-jaeger:4318`. That name
+  only exists inside the project and always means its own Jaeger, so the file can be shared,
+  copied to another checkout and kept when you rename the project. An update puts it back in
+  place of the names that older versions used, `jaeger` and `ddev-<project>-jaeger`, and leaves
+  any other address alone.
 - **Other OTLP backend:** point `OTEL_EXPORTER_OTLP_ENDPOINT` elsewhere and set
   `OTEL_EXPORTER_OTLP_HEADERS` if it needs a token.
-- **Trace retention:** Jaeger keeps the last 500 traces (one framework page can
-  hold thousands of spans). To keep more:
-  `ddev dotenv set .ddev/.env.jaeger --otel-apm-max-traces=2000`.
+- **Trace retention:** Jaeger keeps the last 100 traces, in memory. With pages of 3,200
+  spans it then levels off at about 400 MB; 500 of them took 1.9 GB. To keep more:
+  `ddev dotenv set .ddev/.env.jaeger --otel-apm-max-traces=300`, then `ddev restart`.
 - **Jaeger config:** `.ddev/otel-apm/jaeger.yaml`. It also drops DDEV's
-  healthcheck requests (`/phpstatus` runs every second). Remove its
-  `#ddev-generated` line before you edit it, so updates leave it alone.
+  healthcheck requests (`/phpstatus` runs every second). Delete its first line,
+  `#ddev-generated`, before you edit it: updates and removal then leave it alone.
 - **Versions:** `OTEL_PHP_DISTRO_VERSION` in `web-build/Dockerfile.otel-apm`, and
   `OTEL_APM_JAEGER_IMAGE` for the Jaeger image.
 
@@ -292,8 +370,115 @@ All options: [distro configuration reference](https://github.com/open-telemetry/
 `ddev apm` writes `opentelemetry_distro.enabled` (and `OTEL_SDK_DISABLED`) to
 `99-otel-apm-toggle.ini` in the container and gracefully reloads php-fpm, the
 way `ddev xdebug` does. php.ini settings take precedence over env vars in the
-distro, so this applies immediately. It also stores `OTEL_PHP_ENABLED` in
+distro, so this applies immediately. Requests that are running at that moment get 10 seconds to
+finish, and new ones wait for them; what takes longer than that ends in a 502. The 10 seconds
+are in the web image (`process_control_timeout`), so they also hold for other reloads that let
+php-fpm finish its work. It also stores `OTEL_PHP_ENABLED` in
 `.ddev/.env.web.otel-apm`, which the next `ddev start` uses.
+
+`ddev apm insights` works the same way with the distro's setting
+`opentelemetry_distro.user_bootstrap_php_file`: a PHP file that the distro loads at the start
+of each traced request, here `.ddev/otel-apm/insights.php`. It observes functions from the
+outside with the distro's `hook()`. With tracing off the file isn't loaded, so
+`ddev apm off` stops insights too.
+
+There is room for one such file. If your project already uses that setting, `ddev apm insights on`
+refuses and changes nothing, and `off` leaves your file alone. To use both, add this to
+your own file: `require '/mnt/ddev_config/otel-apm/insights.php';`. Insights are then on as long
+as that line is there, whatever `ddev apm` says.
+
+### Reading the state from the host
+
+Tools can see what is on without running a command, in `.ddev/.env.web.otel-apm`:
+
+| State | How to tell |
+|---|---|
+| Tracing on | `OTEL_PHP_ENABLED="true"` |
+| Insights on | tracing is on, and `OTEL_PHP_USER_BOOTSTRAP_PHP_FILE="/mnt/ddev_config/otel-apm/insights.php"`. Missing or empty is off |
+
+`ddev apm` writes to this file only after the change has worked in the container, so it is
+right after switching on or off and after a restart. In two cases it is ahead of the container
+until the next `ddev restart`: right after installing, and after changing it by hand or with
+`ddev dotenv set`. Take the file as settings, not as local state: if your team commits it,
+switching shows up as a change in git. If you load insights from a bootstrap file of your own,
+only the trace shows that they are on.
+
+## Recorded data
+
+With insights on, a trace also holds the following. Names and meaning are stable: other tools
+read them.
+
+**One span per rendered template.** Name: `twig <template>` or `blade <view>`. Instrumentation
+scope: `ddev-otel-apm.insights`. Kind: internal. Its parent is the span of the template that
+rendered it. Queries and HTTP calls that a template makes are below its span, not always
+directly: Laravel adds spans of its own in between.
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `template.name` | string | `_partials/card.twig`, `components.alert`. Text rendered as a template is `(string template)`; an inline component is `components.<name>` |
+| `template.engine` | string | `twig`, `blade`, or `php` for a plain PHP view in Laravel |
+| `template.kind` | string | `render`; `embed` (named after the template it is in); `macro`; `block`, for a block of a template that isn't being rendered itself |
+| `template.self_ms` | double | time in this template, without the templates it renders |
+| `template.calls` | int | only on a shared span: the number of calls it stands for |
+| `file.count`, `file.ms` | int, double | its file lookups. Missing when there were none |
+
+**Totals, on the root span of the request** (the one from the distro, that has `insights.parts`):
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `insights.parts` | string | what was measured: `templates,files` |
+| `insights.overhead_ms` | double | time spent in the template hooks. The real cost is about twice this |
+| `template.count` | int | renders and embeds, without macros and blocks |
+| `template.total_ms` | double | time in all templates together. Use this, not the sum of the rows in `template.summary` |
+| `template.unmeasured` | int | renders in a Fiber or below `stream()`. They have no span or row and aren't in `template.count`. Their time and file lookups are in those of the measured template that started them, so also in `template.total_ms`; without such a template their time is nowhere. `file.count` and `file.ms` always include their lookups |
+| `template.spans_dropped` | int | templates without a span, because of the limit below |
+| `template.summary` | string, JSON | list, most `self_ms` first: `name`, `path`, `engine`, `kind`, `count`, `self_ms`, `files`, `files_ms` |
+| `template.summary_total` | int | rows before the limits |
+| `file.count`, `file.ms` | int, double | all file lookups |
+| `file.check_count`, `file.list_count`, `file.read_count` | int | the same, by kind: checks, directory lists (`scandir`, `glob`, `opendir`, `dir`), reads |
+| `file.path_count` | int | distinct paths, counted up to 20,000 |
+| `file.functions` | string, JSON | object: function name to number of calls |
+| `file.top_paths` | string, JSON | list, most `count` first: `path`, `count`, `ms`, `functions` (object), and `template`, the one that looked it up most, missing outside templates |
+
+```json
+[{"name": "components.badge", "path": "app/View/Components/Badge.php", "engine": "blade", "kind": "render", "count": 3, "self_ms": 18.571, "files": 6, "files_ms": 0.035}]
+[{"path": "storage/lab/f1.txt", "count": 70, "ms": 0.031, "functions": {"filemtime": 30, "file_exists": 20, "is_file": 20}}]
+```
+
+Paths are relative to the project, or absolute outside it. Times are in milliseconds, with
+three decimals.
+
+**Limits.** `template.count`, `template.total_ms`, `file.count`, `file.ms` and the counts by kind and function
+don't depend on any limit. Neither do the numbers within a row.
+
+| What | Limit |
+|---|---|
+| Spans per template | 25, after that one shared span per parent, with `template.calls` |
+| Template spans per request | 2,000. Queries of a template without a span end up below the one around it |
+| Rows in `template.summary` | 100 |
+| Rows in `file.top_paths` | 50 |
+| Each JSON attribute | 32 KB; rows are left out from the end |
+| Names and paths | 200 characters |
+| Distinct paths that are remembered | 20,000, in the order of first use. Later ones only count in the totals |
+
+**Rules for reading it**
+
+- **Not measured is not 0.** No `insights.parts` on the root span means that nothing was
+  measured, and a part that isn't listed in it wasn't either. `file.count` 0 is a real 0.
+  With `template.unmeasured` above 0, templates are missing, and one that started them has a
+  `self_ms` that is too high.
+- **Use `template.self_ms`** for the time of a template, not the length of its span, or that
+  minus its children. A layout's span encloses the blocks of the page, but their time belongs
+  to the page. A shared span runs from the first call to the last.
+- **Use the totals on the root span** for how often a template rendered or a path was looked up.
+- `self_ms` includes the template's own queries, HTTP calls and file lookups. Self times never
+  overlap, so they add up to all time spent in templates.
+- When a page calls another traced site (or itself), the spans of that request are in the same
+  trace, with their own totals on their own span. Use those of the root span.
+- Jaeger 2.23 sometimes answers HTTP 500 when you ask for a trace while its spans are coming in.
+  Ask again a moment later. A trace is complete when its number of spans stops changing.
+- A Laravel trace has two top-level `GET` spans: the distro's, which starts first and is the
+  root, and Laravel's own.
 
 ## Uninstall
 
@@ -302,9 +487,20 @@ ddev add-on remove otel-apm
 ddev restart
 ```
 
-This removes the Jaeger service, the Dockerfile snippet, both commands and
-`.ddev/.env.web.otel-apm`. The next restart rebuilds the web image without the
-extension.
+This removes the Jaeger service, the Dockerfile snippet, both commands,
+`.ddev/otel-apm` and `.ddev/.env.web.otel-apm`. The next restart rebuilds the web image
+without the extension. If you made a `.ddev/.env.jaeger`, or took over a file by removing
+its `#ddev-generated` line, delete that yourself.
+
+## Tests
+
+```bash
+tests/run.sh          # the hooks on PHP 8.2 to 8.6, and the analyzer: about half a minute
+tests/run.sh --ddev   # also install, switch, update and remove in throwaway DDEV projects
+```
+
+They need Docker, and use only generated data. The first run builds an image with several
+versions of Twig. Independent parts run at the same time.
 
 ## Notes
 
@@ -314,6 +510,6 @@ extension.
 - Don't run another APM agent (New Relic, Datadog, Blackfire probe) at the same
   time. Xdebug works but distorts timings.
 - Jaeger's query API is at `/api/v3/...` (for example
-  `ddev exec curl -s http://jaeger:16686/api/v3/services`). Jaeger v2.23
+  `ddev exec curl -s http://otel-apm-jaeger:16686/api/v3/services`). Jaeger v2.23
   removed the old `/api/services` path. An MCP endpoint for AI agents is at
   `/api/ai/mcp/`.
