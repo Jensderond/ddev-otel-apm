@@ -72,31 +72,24 @@ ddev apm analyze / --json         # machine-readable, for scripts and AI agents
 
 For a path or URL it sends the request itself with a `traceparent` header. The
 trace ID is then known in advance, so other requests can't get mixed in. The
-report (excerpt from a Craft homepage):
+report (excerpt, from a small Laravel test app):
 
 ```text
-GET /  → 200  https://my-blog.ddev.site/
-trace 7ea4150b…  https://my-blog.ddev.site:16687/trace/7ea4150b…
+GET /everything  → 200  https://my-shop.ddev.site/everything
+trace 344f64fa…  https://my-shop.ddev.site:16687/trace/344f64fa…
 
-Time    673.7 ms total: database 161.3 ms (24%), outgoing HTTP 0.2 ms, PHP/other 512.2 ms (76%)
-Work    1498 queries (80 distinct statements, 41 of them schema lookups [dev]), 1 HTTP calls, 3102 spans, 0 errors (+1 dev-only)
+Time    273.5 ms total: database 24.4 ms (9%), outgoing HTTP 0 ms, PHP/other 249.1 ms (91%)
+Work    66 queries (6 distinct statements), 0 HTTP calls, 377 spans, 0 errors
 
 N+1 candidates (same statement ≥10× in a row)
-  1. 634× in 226 ms (34% of the request), 42.6 ms of that in the queries themselves. Same loop as #2
-     INSERT INTO `queue` (`channel`, `job`, `description`, `timePushed`, `ttr`, `delay`, `priority`) VALUES (?, ?, ?, ?, ?, ?, ?)
-     tables: queue. Find the loop that does this per item; eager-load or batch it.
-  2. 636× in 225 ms (33% of the request), 37.7 ms of that in the queries themselves. Same loop as #1
-     SELECT … FROM `imagetransformindex` WHERE ((`assetId`=?) AND (`transformString`=?)) AND (`format`=?) LIMIT ?
-  3. 12× in 70.6 ms (10% of the request), 2.8 ms of that in the queries themselves
-     SELECT … FROM (SELECT … FROM `elements` `elements` INNER JOIN `entries` …
-     where: (`elements`.`id`=?) AND (`elements_sites`.`siteId`=?) AND …
-  6. 13× in 28.8 ms (4% of the request), 5.6 ms of that in the queries themselves. [dev] schema lookup, cached outside dev mode
-     SELECT … FROM `information_schema`.`REFERENTIAL_CONSTRAINTS` AS `rc` JOIN …
-  All loops together: 316.4 ms (47% of the request). Loops overlap, so the lines above do not add up.
+  1. 60× in 35.5 ms (13% of the request), 5 ms of that in the queries themselves
+     select * from `authors` where `authors`.`id` = ? limit ?
+     tables: authors. Find the loop that does this per item; eager-load or batch it.
+  All loops together: 35.5 ms (13% of the request). Loops overlap, so the lines above do not add up.
   A fix wins back at most the loop time and at least the query time: PHP work in the loop that is not about the query stays.
 
-PHP/other time: 141 ms in stretches without any query, 371.2 ms in short gaps between queries
-      56.2 ms  at +604.6 ms, after: INSERT INTO `queue` (`channel`, `job`, …) VALUES (?, ?, ?, ?, ?, ?, ?)
+PHP/other time: 228.2 ms in stretches without any query, 20.9 ms in short gaps between queries
+     178.6 ms  at +48.1 ms, after: select * from `posts`
       …
 ```
 
@@ -262,19 +255,19 @@ ddev apm compare before.json after.json
 The comparison (example):
 
 ```text
-Before  https://my-blog.ddev.site/products  trace 3fb2c2c9…  (median of 5 runs)
-After   https://my-blog.ddev.site/products  trace 7ea4150b…  (median of 5 runs, cold first run left out)
+Before  https://my-shop.ddev.site/products  trace c084cf89…  (median of 5 runs, cold first run left out)
+After   https://my-shop.ddev.site/products  trace d55c7f6a…  (median of 5 runs)
 
                              before      after   change
-Duration ms                   673.7      580.7   -93 (-14%)
-  without outgoing HTTP       673.5      580.4   -93.1 (-14%)
-Database ms                   161.3      113.3   -48 (-30%)
-Queries                        1498        254   -1244 (-83%)
-N+1 candidates                    6          4   -2
+Duration ms                    21.4       11.3   -10.1 (-47%)
+  without outgoing HTTP        21.4       11.3   -10.1 (-47%)
+Database ms                     6.5        1.5   -5 (-77%)
+Queries                          66          7   -59 (-89%)
+N+1 candidates                    1          0   -1
 
 Statements that run a different number of times
-  636× → 49×        SELECT … FROM `imagetransformindex` WHERE ((`assetId`=?) AND …
-  634× → gone       INSERT INTO `queue` (`channel`, `job`, …) VALUES (?, ?, ?, ?, ?, ?, ?)
+  60× → gone        select * from `authors` where `authors`.`id` = ? limit ?
+  new → 1×          select * from `authors` where `authors`.`id` IN (?+)
 ```
 
 Each side is a saved `--json` file or a trace ID that is still in Jaeger.

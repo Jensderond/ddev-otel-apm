@@ -1,9 +1,8 @@
 # Adding otel-apm to an existing project
 
-A walkthrough with a real project: **my-shop-website** (DDEV project
-`my-shop`), a Craft CMS 5 site with its own DDEV commands, a `post-start` hook and
-another add-on already installed. Setup took about two minutes, with no changes
-to the add-on or to the project's code.
+A walkthrough with a made-up project, `my-shop`: a site with its own DDEV
+commands, a `post-start` hook and other add-ons already installed. Setup takes
+about two minutes, without changes to the add-on or to the project's code.
 
 ## 1. Check the project first (1 minute)
 
@@ -13,22 +12,22 @@ grep -E '^(php_version|webserver_type|project_tld)' .ddev/config.yaml
 ls .ddev/web-build .ddev/addon-metadata
 ```
 
-What to look for, and what my-shop had:
+What to look for, and what `my-shop` has:
 
-| Check | Needs | my-shop |
+| Check | Needs | `my-shop` |
 | --- | --- | --- |
 | `php_version` | 8.2 to 8.6. On older versions the extension doesn't load and the site runs as before | `8.4` ✓ |
 | `webserver_type` | `nginx-fpm` or `apache-fpm` | `nginx-fpm` ✓ |
 | Other APM agents (New Relic, Datadog, Blackfire) | none, or turn them off | none ✓ |
 | `.ddev/web-build/Dockerfile*` | other snippets are fine: DDEV concatenates them | only `Dockerfile.example` ✓ |
-| Other add-ons | no conflict unless one also defines a `jaeger` service or a `Dockerfile.otel-apm` | `craft-sync`, `ddev-vite-sidecar` ✓ |
+| Other add-ons | no conflict unless one also defines a `jaeger` service or a `Dockerfile.otel-apm` | `ddev-redis` ✓ |
 | `hooks: post-start` | runs again on `ddev restart`: make sure that's harmless | `exec-host: ddev init`, which skips itself once `.ddev/.init` exists ✓ |
 
 The last row is the one to actually read. A `post-start` hook that imports a
 database or runs a build would run again on the restart in step 2.
 
 The Jaeger UI port (16687) is routed per hostname, so several projects can run
-it at the same time (`my-blog.ddev.site:16687` and `my-shop.ddev.site:16687`
+it at the same time (`my-shop.ddev.site:16687` and `my-blog.ddev.site:16687`
 side by side).
 
 ## 2. Install and restart
@@ -67,42 +66,39 @@ ddev apm analyze /
 
 ## 4. Read the first report
 
-On my-shop's homepage (excerpt):
+On a page of a small Laravel test app (excerpt):
 
 ```text
-GET /  → 200  https://my-shop.ddev.site/
+GET /everything  → 200  https://my-shop.ddev.site/everything
 
-Time    1784.8 ms total: database 328.1 ms (18%), outgoing HTTP 89.2 ms, PHP/other 1367.5 ms (77%)
-Work    826 queries (118 distinct statements), 3 HTTP calls, 1782 spans, 1 errors
+Time    273.5 ms total: database 24.4 ms (9%), outgoing HTTP 0 ms, PHP/other 249.1 ms (91%)
+Work    66 queries (6 distinct statements), 0 HTTP calls, 377 spans, 0 errors
 
 N+1 candidates (same statement ≥10× in a row)
-  2. 465× spread over 940.8 ms (53% of the request), 31.2 ms in the queries themselves
-     SELECT … FROM `imagetransformindex` WHERE ((`assetId`=?) AND (`transformString`=?)) AND (`format`=?) LIMIT ?
-  4. 110× spread over 734.6 ms (41% of the request), 10.8 ms in the queries themselves
-     INSERT INTO `queue` (`channel`, `job`, …) VALUES (?, ?, ?, ?, ?, ?, ?)
-  5. 12× spread over 521.1 ms (29% of the request), 2.6 ms in the queries themselves
-     SELECT … FROM `neoblocktypes` `bt` INNER JOIN `fields` `f` ON `f`.`id` = `bt`.`fieldId` WHERE `f`.`type`=? …
+  1. 60× in 35.5 ms (13% of the request), 5 ms of that in the queries themselves
+     select * from `authors` where `authors`.`id` = ? limit ?
 
-Outgoing HTTP calls
-    2×      88.8 ms  GET https://reviews.example/feed.json [400]
-    1×       0.5 ms  GET http://localhost:5173/__vite_ping
+PHP/other time: 228.2 ms in stretches without any query, 20.9 ms in short gaps between queries
+     178.6 ms  at +48.1 ms, after: select * from `posts`
 ```
 
-What the first run surfaced, without reading any code:
+What this first run shows, without reading any code:
 
-- **Image transforms are looked up one by one**: 465 lookups on the transform
-  index and 110 queue jobs pushed during a single page view. That is Craft
-  generating transforms on the fly; check the transform settings and whether the
-  queue runs locally.
-- **Neo block types are loaded repeatedly**: 12× and 11× per page, a candidate
-  for caching.
-- **An external API runs on every request**: the review service review feed, twice, 89 ms,
-  and it returns 400. That call should be cached, and the 400 investigated.
-- **The Vite dev server isn't running** (`localhost:5173` refused), so each page
-  load pays for a failed ping.
+- **Authors are looked up one by one**: 60 queries on `authors`, one for each
+  post. Eager-load them with the posts.
+- **Most of the time isn't in the database**: 178.6 ms passes after the posts
+  are loaded, without any query. `ddev apm insights on` shows which templates
+  and file lookups that is.
 
-The same image-transform pattern showed up on the first project this add-on was
-tested on, so it's worth checking on every Craft site.
+On a Craft site, also look for:
+
+- the same query on `imagetransformindex` for every image: Craft looks up or
+  generates image transforms on the fly. Check the transform settings and
+  whether the queue runs locally.
+- an external API that is called on every request, under "Outgoing HTTP calls".
+  Cache it.
+- a failed call to `localhost:5173`: the Vite dev server isn't running, so every
+  page load pays for a failed ping.
 
 ## 5. Decide what to commit
 
