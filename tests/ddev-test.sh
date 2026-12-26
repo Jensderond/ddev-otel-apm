@@ -89,6 +89,16 @@ loops() {
     echo implode("+", $counts), " ", $r["summary"]["queries_without_sql"];'
 }
 
+# How many traces there are in the Jaeger of this project.
+traces() {
+  local found
+  # Time to arrive.
+  sleep 3
+  found=$(curl -sk "${url}:16687/api/v3/trace-summaries?query.serviceName=${name}&query.startTimeMin=2020-01-01T00:00:00Z&query.startTimeMax=2100-01-01T00:00:00Z&query.searchDepth=100")
+  [[ "${found}" == *summaries* ]] || { echo "no answer: ${found}"; return; }
+  (grep -o '"traceId"' <<<"${found}" || true) | wc -l | tr -d ' '
+}
+
 expect() { # <what> <state>
   check "$1: recorded" "$2" "$(recorded)"
   check "$1: host file" "$2" "$(host_state)"
@@ -128,6 +138,16 @@ quiet ddev add-on get "${addon}"
 quiet ddev restart -y
 
 test_switch() {
+  # Before any page is loaded: these commands are no requests of the site.
+  local loaded
+  loaded=$(ddev apm | grep -c 'PHP extension:      loaded' || true)
+  quiet ddev apm insights on
+  quiet ddev apm off
+  quiet ddev apm on
+  quiet ddev apm insights off
+  ddev apm analyze >/dev/null 2>&1 </dev/null || true
+  check "status sees the extension" 1 "${loaded}"
+  check "the commands leave no trace" 0 "$(traces)"
   check "the page works" fpm-fcgi "$(curl -sk "${url}/")"
   expect "after install" tracing
   check "after install: one loop, with its SQL" "1500 0" "$(loops)"

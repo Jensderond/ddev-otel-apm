@@ -86,13 +86,19 @@ write_toggle() {
   " </dev/null
 }
 
+# What php-fpm loads and sets for web requests. With tracing off for this one run: the distro
+# would record it as a request, without a path.
+fpm_info() {
+  ddev exec --raw bash -c '"php-fpm${DDEV_PHP_VERSION}" -d opentelemetry_distro.enabled=false -i 2>/dev/null' </dev/null
+}
+
 # A bootstrap file of the project's own: the distro has room for one. Empty if there is none.
 own_bootstrap() {
   local file
   file=$(ddev dotenv get "${ENV_FILE}" --otel-php-user-bootstrap-php-file 2>/dev/null || true)
   if [ -z "${file}" ] && web_running; then
     # Or set in another place, such as .ddev/php/*.ini. This is what the distro ends up with.
-    file=$(ddev exec --raw bash -c '"php-fpm${DDEV_PHP_VERSION}" -i 2>/dev/null | sed -n "s/^user_bootstrap_php_file => *//p"' </dev/null || true)
+    file=$(fpm_info | tr -d '\r' | sed -n 's/^user_bootstrap_php_file => *//p' || true)
   fi
   [ "${file}" = "${INSIGHTS}" ] || echo "${file}"
 }
@@ -169,8 +175,8 @@ status() {
   local persisted runtime="(web container not running)" insights="" loaded="" jaeger="stopped"
   persisted=$(ddev dotenv get "${ENV_FILE}" --otel-php-enabled 2>/dev/null || echo "?")
   if web_running; then
-    # php-fpm -i loads the fpm conf.d, so this is what web requests get.
-    loaded=$(ddev exec --raw bash -c '"php-fpm${DDEV_PHP_VERSION}" -i 2>/dev/null | grep -q "^opentelemetry_distro" && echo loaded || echo not-loaded' </dev/null)
+    loaded=not-loaded
+    if grep -q '^opentelemetry_distro' <<<"$(fpm_info || true)"; then loaded=loaded; fi
     read -r runtime insights < <(runtime_state)
   fi
   docker inspect -f '{{.State.Running}}' "ddev-${DDEV_SITENAME}-jaeger" 2>/dev/null | grep -q true && jaeger="running"
