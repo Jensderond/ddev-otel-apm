@@ -59,6 +59,9 @@ ddev exec php \
   craft queue/run
 ```
 
+Craft's queue over the web and the timers of its control panel are left out as well: see
+[Requests that are not recorded](#requests-that-are-not-recorded).
+
 ## Analyzing a request: `ddev apm analyze`
 
 ```bash
@@ -361,6 +364,37 @@ All options: [distro configuration reference](https://github.com/open-telemetry/
   `#ddev-generated`, before you edit it: updates and removal then leave it alone.
 - **Versions:** `OTEL_PHP_DISTRO_VERSION` in `web-build/Dockerfile.otel-apm`, and
   `OTEL_APM_JAEGER_IMAGE` for the Jaeger image.
+
+### Requests that are not recorded
+
+By default the add-on leaves these out. No span is made for them at all:
+
+| Request | Why |
+|---|---|
+| Craft's queue over the web: `queue/run`, `queue/retry` and `queue/retry-all`, which run the jobs too | One run can be a trace of hundreds of thousands of spans. We saw 650,000: Jaeger then held over 500 MB, and every search took 10 to 20% of a core for as long as that trace was in memory |
+| What Craft's control panel asks on a timer: the progress of jobs, who else is editing, whether you are still logged in | An open tab asks every few seconds to every minute, and pushes the pages you want to see out of Jaeger's 100 traces |
+
+They are recognised by their address, with the distro's setting `OTEL_PHP_EXCLUDED_URLS`. That works
+with a control panel prefix, and with `index.php?p=…`. Craft puts `dontExtendSession=1` in the address of what
+it asks on a timer; opening or saving something in the control panel is still recorded. So is a
+page of your site that a job requests: that is a request, and a trace, of its own.
+
+To see why a job is slow, record the queue too, and leave out only the timers:
+
+```bash
+ddev dotenv set .ddev/.env.web.otel-apm --otel-php-excluded-urls='dontExtendSession=1'
+ddev restart
+```
+
+An empty value (`--otel-php-excluded-urls=`) records everything. An update keeps what you set. To go back to the default, delete
+the line from `.ddev/.env.web.otel-apm`, and run `ddev add-on get` and `ddev restart`.
+
+You can add addresses of your own. The value is a list of regular expressions, separated by commas and matched against
+the path with its query string. A `/` in the query string is often `%2F`. Don't use a `|` or a comma
+within an expression: the distro has its own use for those, and the expression then stops working. If your Craft
+project has an `actionTrigger` of its own, add the address of its queue too.
+
+`ddev apm` says when the setting is in use. `ddev apm analyze` can't find a trace of an address that is left out.
 
 ### How on/off works
 

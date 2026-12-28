@@ -154,6 +154,12 @@ final class Insights
         // The distro's own copy of the OpenTelemetry classes has a prefix, so it
         // can't clash with a copy in the project.
         self::$ns = \OpenTelemetry\Distro\get_config_option_by_name('scoped_deps_enabled') ? 'OTelDistroScoped\\' : '';
+        // The distro looks at OTEL_PHP_EXCLUDED_URLS after it has loaded this file. A queue that
+        // runs for minutes must not pay for hooks, and remember every render, for nothing.
+        $excluded = [self::$ns . 'OpenTelemetry\SDK\SdkAutoloader', 'isExcludedUrl'];
+        if (is_callable($excluded) && $excluded()) {
+            return;
+        }
         self::$clockOffset = (int) (microtime(true) * 1e9) - hrtime(true);
 
         // Runs just before the root span ends, after all shutdown functions of the project.

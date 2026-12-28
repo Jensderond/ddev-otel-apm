@@ -183,7 +183,8 @@ function loadTrace(string $traceId, int $wait): array
 
     if (!$spans) {
         fail("trace {$traceId} not found in Jaeger" . ($wait ? " after {$wait}s" : '')
-            . ". Is tracing on (ddev apm), and does the URL run PHP? Jaeger only keeps the most recent traces, in memory.");
+            . ". Is tracing on (ddev apm), and does the URL run PHP? Jaeger only keeps the most recent traces, in memory."
+            . (getenv('OTEL_PHP_EXCLUDED_URLS') ? ' Addresses that match OTEL_PHP_EXCLUDED_URLS are not recorded.' : ''));
     }
 
     return $spans;

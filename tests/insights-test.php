@@ -8,8 +8,11 @@ require __DIR__ . '/helpers.php';
 
 $version = $argv[1];
 
-/** @return array{spans: list<array>, root: array, waited: array<string, float>, stderr: string} */
-function page(string $scenario, string $library = '-', bool $yield = false, bool $insights = true): array
+/**
+ * @param array<string, string> $server more environment variables, which PHP on the command line also puts in $_SERVER
+ * @return array{spans: list<array>, root: array, waited: array<string, float>, stderr: string}
+ */
+function page(string $scenario, string $library = '-', bool $yield = false, bool $insights = true, array $server = []): array
 {
     global $version;
     $distro = '/opt/opentelemetry/php/distro';
@@ -24,7 +27,7 @@ function page(string $scenario, string $library = '-', bool $yield = false, bool
         '-d', 'error_reporting=8191', '-d', 'display_errors=stderr', '-d', 'zend.assertions=1',
         __DIR__ . '/page.php', $scenario, $library, $yield ? '1' : '0',
     ];
-    $env = ['OTEL_PHP_ENABLED' => 'true', 'OTEL_TRACES_EXPORTER' => 'console', 'OTEL_PHP_TRANSACTION_SPAN_ENABLED_CLI' => 'true', 'OTEL_PHP_LOG_LEVEL_STDERR' => 'error', 'PATH' => getenv('PATH')];
+    $env = ['OTEL_PHP_ENABLED' => 'true', 'OTEL_TRACES_EXPORTER' => 'console', 'OTEL_PHP_TRANSACTION_SPAN_ENABLED_CLI' => 'true', 'OTEL_PHP_LOG_LEVEL_STDERR' => 'error', 'PATH' => getenv('PATH')] + $server;
     $process = proc_open($command, [1 => ['pipe', 'w'], 2 => ['file', '/tmp/stderr', 'w']], $pipes, null, $env);
     $out = (string) stream_get_contents($pipes[1]);
     proc_close($process);
@@ -219,5 +222,35 @@ same('queries: no PHP warnings in the page', '', $page['stderr']);
 $page = page('page', 'twig-3.32.1', insights: false);
 check('off: the page is traced', count($page['spans']) === 1, count($page['spans']));
 same('off: no insights', [], $page['root']);
+
+// --- addresses that are left out, with the setting that install.yaml writes
+$install = file_get_contents(__DIR__ . '/../install.yaml');
+preg_match("/^ +queue='(.+)'$/m", $install, $queue);
+preg_match('/^ +excluded="(.+)"$/m', $install, $excluded);
+$setting = str_replace('${queue}', $queue[1] ?? '', $excluded[1] ?? '');
+check('left out: the setting is found', str_contains($setting, 'queue') && !str_contains($setting, '$'), $setting);
+$request = fn (string $url, bool $insights = true, string $scenario = 'page', string $library = 'twig-3.32.1') => page(
+    $scenario, $library, insights: $insights, server: ['REQUEST_URI' => $url, 'OTEL_PHP_EXCLUDED_URLS' => $setting],
+);
+foreach ([
+    '/actions/queue/run', '/index.php/actions/queue/run', '/index.php?p=actions/queue/run', '/admin/actions/queue/run?site=en',
+    '/index.php?p=beheer%2Factions%2Fqueue%2Frun&site=en&v=1700000000000', '/index.php?p=admin%2factions%2fqueue%2frun', '/?action=queue/run',
+    '/index.php?p=admin%2Factions%2Fqueue%2Fretry&v=1', '/admin/actions/queue/retry-all',
+    '/index.php?p=admin%2Factions%2Fqueue%2Fget-job-info&limit=50&dontExtendSession=1&v=1',
+    '/admin/actions/elements/recent-activity?dontExtendSession=1&v=1', '/index.php?p=admin/actions/users/session-info&dontExtendSession=1',
+] as $url) {
+    $page = $request($url);
+    same("left out: {$url}", [0, ''], [count($page['spans']), $page['stderr']]);
+}
+same('left out: queries, without insights', 0, count($request('/actions/queue/run', false, 'queries', '-')['spans']));
+check('left out: file lookups', $request('/actions/queue/run', true, 'files', '-')['spans'] === []);
+foreach ([
+    '/', '/news/queue/run', '/actions/users/login', '/admin/utilities/queue-manager', '/index.php?p=admin%2Factions%2Fqueue%2Frelease&v=1',
+    '/index.php?p=admin%2Factions%2Felements%2Fsave-draft&v=1', '/news/actions-and-the-queue-to-run-them',
+] as $url) {
+    check("not left out: {$url}", count($request($url)['spans']) > 1);
+}
+$page = page('page', 'twig-3.32.1', server: ['REQUEST_URI' => '/actions/queue/run', 'OTEL_PHP_EXCLUDED_URLS' => '']);
+check('an empty setting records the queue', count($page['spans']) > 1, count($page['spans']));
 
 finish("insights and queries on PHP {$version}");

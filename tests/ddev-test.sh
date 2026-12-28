@@ -44,12 +44,12 @@ check() { # <what> <expected> <got>
   fi
 }
 
-# Requests the page with a trace id of our own, and says what was recorded.
-recorded() {
+# Requests a page with a trace id of our own, and says what was recorded.
+recorded() { # [path]
   local id body
   id=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
   echo "${id}" >"${dir}.trace"
-  curl -sk -o /dev/null -H "traceparent: 00-${id}-00f067aa0ba902b7-01" "${url}/"
+  curl -sk -o /dev/null -H "traceparent: 00-${id}-00f067aa0ba902b7-01" "${url}${1:-/}"
   for _ in 1 2 3 4 5 6 7 8; do
     sleep 1
     body=$(curl -sk "${url}:16687/api/v3/traces/${id}" || true)
@@ -97,6 +97,24 @@ traces() {
   found=$(curl -sk "${url}:16687/api/v3/trace-summaries?query.serviceName=${name}&query.startTimeMin=2020-01-01T00:00:00Z&query.startTimeMax=2100-01-01T00:00:00Z&query.searchDepth=100")
   [[ "${found}" == *summaries* ]] || { echo "no answer: ${found}"; return; }
   (grep -o '"traceId"' <<<"${found}" || true) | wc -l | tr -d ' '
+}
+
+# Requests that the add-on leaves out by default. Also not as a trace of their own, without a parent.
+test_left_out() {
+  local before path
+  before=$(traces)
+  for path in '/index.php?p=actions/queue/run&queries' '/index.php?p=admin%2Factions%2Fqueue%2Fretry&v=1' \
+    '/index.php?p=admin%2Factions%2Fqueue%2Fget-job-info&dontExtendSession=1&v=1'; do
+    check "left out: ${path}" "nothing fpm-fcgi" "$(recorded "${path}") $(curl -sk "${url}${path}")"
+  done
+  # Only nginx sends these to index.php without a .htaccess.
+  if [ "${webserver}" = nginx-fpm ]; then
+    check "left out: /actions/queue/run" nothing "$(recorded /actions/queue/run)"
+    check "left out: with a control panel prefix" nothing "$(recorded '/admin/actions/queue/run?site=en')"
+  fi
+  check "left out: no traces of any kind" "${before}" "$(traces)"
+  check "not left out: another action" tracing "$(recorded '/index.php?p=admin%2Factions%2Fqueue%2Frelease')"
+  check "status says so" 1 "$(ddev apm | grep -c 'OTEL_PHP_EXCLUDED_URLS')"
 }
 
 expect() { # <what> <state>
@@ -151,6 +169,7 @@ test_switch() {
   check "the page works" fpm-fcgi "$(curl -sk "${url}/")"
   expect "after install" tracing
   check "after install: one loop, with its SQL" "1500 0" "$(loops)"
+  test_left_out
   quiet ddev apm insights on
   expect "insights on" insights
   report=$(ddev apm analyze / 2>/dev/null)
@@ -240,7 +259,7 @@ test_update() {
   check "older version: loses SQL" "990+510 990" "$(loops)"
   quiet ddev apm insights on
   # An update keeps what the README says you can change.
-  quiet ddev dotenv set .ddev/.env.web.otel-apm --otel-service-name=my-shop --otel-php-transaction-url-groups='/product/*'
+  quiet ddev dotenv set .ddev/.env.web.otel-apm --otel-service-name=my-shop --otel-php-transaction-url-groups='/product/*' --otel-php-excluded-urls=
   sed -i.bak -e 1d -e 's/OTEL_APM_MAX_TRACES:-[0-9]*/OTEL_APM_MAX_TRACES:-42/' .ddev/otel-apm/jaeger.yaml
   rm .ddev/otel-apm/jaeger.yaml.bak
   # As in versions that had the marker in a second place.
@@ -249,6 +268,7 @@ test_update() {
   quiet ddev add-on get "${addon}"
   check "update keeps the service name" 'OTEL_SERVICE_NAME="my-shop"' "$(grep OTEL_SERVICE_NAME .ddev/.env.web.otel-apm)"
   check "update keeps other settings" 1 "$(grep -c '/product/\*' .ddev/.env.web.otel-apm)"
+  check "update keeps the queue recorded" 'OTEL_PHP_EXCLUDED_URLS=""' "$(grep EXCLUDED_URLS .ddev/.env.web.otel-apm)"
   check "update keeps your own jaeger.yaml" 1 "$(grep -c 'MAX_TRACES:-42' .ddev/otel-apm/jaeger.yaml)"
   check "update replaces generated files" 0 "$(grep -c '^# mine' .ddev/otel-apm/analyze.php)"
   # The addresses that older versions wrote, and one of your own.
@@ -265,6 +285,12 @@ test_update() {
   quiet ddev restart -y
   expect "insights on after an update" insights
   check "after an update: one loop, with its SQL" "1500 0" "$(loops)"
+  check "the queue is recorded with an empty setting" insights "$(recorded '/index.php?p=actions/queue/run')"
+  # An older version didn't have the setting.
+  sed -i.bak /EXCLUDED_URLS/d .ddev/.env.web.otel-apm
+  rm .ddev/.env.web.otel-apm.bak
+  quiet ddev add-on get "${addon}"
+  check "update adds the setting" 1 "$(grep -c '^OTEL_PHP_EXCLUDED_URLS=".*queue' .ddev/.env.web.otel-apm)"
 
   # Another project's Jaeger is on the shared network with the name "jaeger" too.
   docker run -d --rm --name "${name}-other" --network ddev_default --network-alias jaeger --entrypoint sleep "$(docker inspect -f '{{.Config.Image}}' "ddev-${name}-web")" 600 >/dev/null

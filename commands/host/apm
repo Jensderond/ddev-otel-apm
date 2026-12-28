@@ -192,6 +192,9 @@ status() {
     if [ "${insights}" = "${INSIGHTS}" ]; then insights=on; else insights=off; fi
     echo "Template insights:  ${insights} at the next 'ddev start'"
   fi
+  if [ -n "$(ddev dotenv get "${ENV_FILE}" --otel-php-excluded-urls 2>/dev/null || true)" ]; then
+    echo "Not recorded:       addresses that match OTEL_PHP_EXCLUDED_URLS in ${ENV_FILE}"
+  fi
   [ -n "${loaded}" ] && echo "PHP extension:      ${loaded} (PHP ${DDEV_PHP_VERSION:-?})"
   echo "Jaeger:             ${jaeger} - $(ui_url)"
   if [ "${loaded}" = "not-loaded" ]; then

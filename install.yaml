@@ -45,10 +45,15 @@ post_install_actions:
     if grep -qE '^OTEL_EXPORTER_OTLP_ENDPOINT="?http://(jaeger|ddev-[^/:"]+-jaeger):4318/?"?$' "$file" 2>/dev/null; then
       ddev dotenv set ".ddev/$file" --otel-exporter-otlp-endpoint="${jaeger}"
     fi
+    # Requests that are not recorded: Craft's queue over the web ("retry" runs it too), and what
+    # its control panel asks on a timer. Matched against the address, where a / can be a %2F.
+    # The distro puts these between | and splits them at commas, so neither can be in one.
+    queue='action[s=/%2Ff]+queue[/%2Ff]+'
+    excluded="${queue}run,${queue}retry,dontExtendSession=1"
     set --
     for name in OTEL_PHP_ENABLED OTEL_SERVICE_NAME OTEL_RESOURCE_ATTRIBUTES OTEL_EXPORTER_OTLP_ENDPOINT \
       OTEL_EXPORTER_OTLP_PROTOCOL OTEL_TRACES_EXPORTER OTEL_METRICS_EXPORTER OTEL_LOGS_EXPORTER \
-      OTEL_PHP_ASYNC_TRANSPORT_SHUTDOWN_TIMEOUT; do
+      OTEL_PHP_ASYNC_TRANSPORT_SHUTDOWN_TIMEOUT OTEL_PHP_EXCLUDED_URLS; do
       grep -q "^${name}=" "$file" 2>/dev/null && continue
       case "${name}" in
         OTEL_PHP_ENABLED) set -- "$@" --otel-php-enabled=true ;;
@@ -60,6 +65,7 @@ post_install_actions:
         OTEL_METRICS_EXPORTER) set -- "$@" --otel-metrics-exporter=none ;;
         OTEL_LOGS_EXPORTER) set -- "$@" --otel-logs-exporter=none ;;
         OTEL_PHP_ASYNC_TRANSPORT_SHUTDOWN_TIMEOUT) set -- "$@" --otel-php-async-transport-shutdown-timeout=2s ;;
+        OTEL_PHP_EXCLUDED_URLS) set -- "$@" --otel-php-excluded-urls="${excluded}" ;;
       esac
     done
     [ $# -eq 0 ] || ddev dotenv set ".ddev/$file" "$@"
