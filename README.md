@@ -14,6 +14,9 @@ no `composer require`.
   `ddev apm insights on`.
 - **Switch:** `ddev apm off` removes the overhead without a rebuild.
 
+For a window that finds what makes a page slow in these traces, see
+[Flatline](https://github.com/Jensderond/flatline).
+
 ## Requirements
 
 - DDEV v1.24.3 or newer
@@ -24,9 +27,9 @@ no `composer require`.
 ## Install
 
 ```bash
-ddev add-on get /path/to/ddev-otel-apm   # or a git URL once published
+ddev add-on get Jensderond/ddev-otel-apm
 ddev restart
-ddev jaeger                              # opens https://<project>.ddev.site:16687
+ddev jaeger                                # opens https://<project>.ddev.site:16687
 ```
 
 Load any page, then pick your project in the **Service** list in Jaeger and click
@@ -572,3 +575,7 @@ versions of Twig. Independent parts run at the same time.
   `ddev exec curl -s http://otel-apm-jaeger:16686/api/v3/services`). Jaeger v2.23
   removed the old `/api/services` path. An MCP endpoint for AI agents is at
   `/api/ai/mcp/`.
+
+## License
+
+[MIT](LICENSE)

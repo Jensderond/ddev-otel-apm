@@ -33,7 +33,7 @@ side by side).
 ## 2. Install and restart
 
 ```bash
-ddev add-on get ~/Sites/ddev-otel-apm   # or the git URL once published
+ddev add-on get Jensderond/ddev-otel-apm
 ddev restart
 ```
 
@@ -117,10 +117,8 @@ The add-on added only new files. It changed nothing that existed:
 - **Keep it to yourself:** commit nothing. Tracing only exists on your machine.
   Remove it with `ddev add-on remove otel-apm && ddev restart`.
 - **Share it with the team:** commit all of the above. Teammates get Jaeger and
-  `ddev apm` at their next `ddev restart`, without installing anything. The
-  manifest's `repository` is the path it was installed from. While that is a
-  local path (`/Users/…/ddev-otel-apm`), teammates can't run `ddev add-on get` to
-  update it, so install it from a git URL before committing.
+  `ddev apm` at their next `ddev restart`, without installing anything. Update
+  it with `ddev add-on get Jensderond/ddev-otel-apm`.
 
 Tracing adds a little to every request (about 60 ms on a heavy Craft page).
 Anyone who doesn't want it runs `ddev apm off`. That is stored in their own
