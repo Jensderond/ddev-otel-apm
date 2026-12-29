@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the tests of this add-on. Needs Docker; all data is generated.
 #
-#   tests/run.sh          the hooks on PHP 8.2 to 8.6, and the analyzer (the first time it builds an image)
+#   tests/run.sh          the hooks and the size of answers on PHP 8.2 to 8.6, and the analyzer (the first time it builds an image)
 #   tests/run.sh --ddev   also installs the add-on in a throwaway DDEV project, on nginx and on apache
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -51,6 +51,7 @@ in_container() {
 part analyze in_container /addon/tests/analyze-test.php
 for v in 8.2 8.3 8.4 8.5 8.6; do
   part "php-${v}" in_container /addon/tests/insights-test.php "${v}"
+  part "size-${v}" in_container /addon/tests/size-test.php "${v}"
 done
 finish_parts
 

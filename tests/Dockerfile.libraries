@@ -1,5 +1,5 @@
 
-# Versions of Twig that each render in a different way, and Laravel's Blade.
+# Versions of Twig that each render in a different way, Laravel's Blade, and what Craft and Laravel send answers with.
 RUN set -eux; export COMPOSER_ALLOW_SUPERUSER=1; \
     composer config -g policy.advisories.block false 2>/dev/null || true; \
     composer config -g audit.block-insecure false 2>/dev/null || true; \
@@ -9,4 +9,7 @@ RUN set -eux; export COMPOSER_ALLOW_SUPERUSER=1; \
     done; \
     mkdir -p /libraries/blade; cd /libraries/blade; \
     composer config --global platform.php 8.2.0; \
-    composer require -q --no-interaction 'illuminate/view:^12' 'illuminate/config:^12'
+    composer require -q --no-interaction 'illuminate/view:^12' 'illuminate/config:^12'; \
+    mkdir -p /libraries/http; cd /libraries/http; \
+    echo '{"replace":{"bower-asset/jquery":"*","bower-asset/inputmask":"*","bower-asset/punycode":"*","bower-asset/yii2-pjax":"*"},"config":{"allow-plugins":false}}' > composer.json; \
+    composer require -q --no-interaction --ignore-platform-reqs yiisoft/yii2 'symfony/http-foundation:^7'

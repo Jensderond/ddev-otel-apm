@@ -63,6 +63,11 @@ arrived_in() { # <url>
   curl -sk "$1:16687/api/v3/traces/$(cat "${dir}.trace")" | grep -o resourceSpans | head -1 || true
 }
 
+# The size of the answer in the trace of the last recorded().
+answer_size() {
+  curl -sk "${url}:16687/api/v3/traces/$(cat "${dir}.trace")" | grep -o '"http.response.body.size","value":{"intValue":"[0-9]*' | grep -o '[0-9]*$' || true
+}
+
 endpoint() {
   grep OTLP_ENDPOINT .ddev/.env.web.otel-apm
 }
@@ -172,6 +177,7 @@ test_switch() {
   test_left_out
   quiet ddev apm insights on
   expect "insights on" insights
+  check "insights on: the size of the answer" 8 "$(answer_size)"
   report=$(ddev apm analyze / 2>/dev/null)
   check "analyze: file lookups" "File lookups: 12 in" "$(grep -o 'File lookups: 12 in' <<<"${report}" || true)"
   quiet ddev apm off

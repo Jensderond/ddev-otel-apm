@@ -172,6 +172,8 @@ and fetching included. With insights off the report says `not measured`, never 0
   `file…` functions (`filemtime`, `filesize` and so on), `scandir`, `glob`,
   `opendir`, `dir`, `fopen`, `file_get_contents`, `file`, `readfile` and
   `parse_ini_file`. Only the totals are kept, not each call.
+- **The size of the answer**: the bytes of the body, before the web server compresses it, and its
+  `Content-Type`. They are in the trace, not in the report.
 
 **What is not**
 
@@ -185,6 +187,7 @@ and fetching included. With insights off the report says `not measured`, never 0
   file lookups. Its time is then too high, and not exact. (OpenTelemetry itself gives a PHP warning for a
   query or cURL call inside a Fiber. That comes with tracing, also with insights off.)
 - Other template engines. A plain PHP view in Laravel is measured, with engine `php`.
+- The size of some answers. It is left out when it isn't certain, see [Recorded data](#recorded-data).
 
 A template's time includes its own queries and file lookups, and the first time also
 loading the PHP classes it needs.
@@ -413,8 +416,10 @@ php-fpm finish its work. It also stores `OTEL_PHP_ENABLED` in
 `ddev apm insights` works the same way with the distro's setting
 `opentelemetry_distro.user_bootstrap_php_file`: a PHP file that the distro loads at the start
 of each traced request, here `.ddev/otel-apm/insights.php`. It observes functions from the
-outside with the distro's `hook()`. With tracing off the file isn't loaded, so
-`ddev apm off` stops insights too.
+outside with the distro's `hook()`. For the size of the answer it replaces the empty output buffer that
+PHP starts a request with (`output_buffering`, 4096 in DDEV) by one of the same size that also counts, so
+the site finds as many buffers as before. That takes less than 0.1 ms, also for a page of 1 MB.
+With tracing off the file isn't loaded, so `ddev apm off` stops insights too.
 
 There is room for one such file. If your project already uses that setting, `ddev apm insights on`
 refuses and changes nothing, and `off` leaves your file alone. To use both, add this to
@@ -490,6 +495,8 @@ directly: Laravel adds spans of its own in between.
 |---|---|---|
 | `insights.parts` | string | what was measured: `templates,files` |
 | `insights.overhead_ms` | double | time spent in the template hooks. The real cost is about twice this |
+| `http.response.body.size` | int | bytes of the answer's body, before compression. Missing when it isn't certain |
+| `http.response.header.content-type` | list of strings | one: what those bytes are. Only there with the size |
 | `template.count` | int | renders and embeds, without macros and blocks |
 | `template.total_ms` | double | time in all templates together. Use this, not the sum of the rows in `template.summary` |
 | `template.unmeasured` | int | renders in a Fiber or below `stream()`. They have no span or row and aren't in `template.count`. Their time and file lookups are in those of the measured template that started them, so also in `template.total_ms`; without such a template their time is nowhere. `file.count` and `file.ms` always include their lookups |
@@ -529,6 +536,11 @@ don't depend on any limit. Neither do the numbers within a row.
   measured, and a part that isn't listed in it wasn't either. `file.count` 0 is a real 0.
   With `template.unmeasured` above 0, templates are missing, and one that started them has a
   `self_ms` that is too high.
+- **No `http.response.body.size` means not known**, also with insights on. It is there for what Craft,
+  Laravel and plain PHP send in the usual ways, files included. It is missing for `HEAD`, 204 and 304,
+  for a page that compresses its own answer, and for a file that the web server sends
+  (`X-Accel-Redirect`, `X-Sendfile`). When a page removes PHP's output buffer, or `output_buffering` is off,
+  it is only there if the page sets `Content-Length`. Craft's error pages remove that buffer.
 - **Use `template.self_ms`** for the time of a template, not the length of its span, or that
   minus its children. A layout's span encloses the blocks of the page, but their time belongs
   to the page. A shared span runs from the first call to the last.

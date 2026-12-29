@@ -6,13 +6,14 @@
  * Adds to every trace:
  *  - one span per rendered Twig or Blade template, with its exact self time;
  *  - the number and time of file checks and reads, as totals (never a span per
- *    call): per template, and for the whole request on the root span.
+ *    call): per template, and for the whole request on the root span;
+ *  - the size of the answer's body and its Content-Type, on the root span, when that size is known.
  *
  * The distro loads this file at the start of each request, through its option
  * opentelemetry_distro.user_bootstrap_php_file. Nothing in the project changes.
  * It only uses the distro's hook() function, which observes functions from the
  * outside; a hook that throws is logged by the extension and never reaches the
- * page.
+ * page. The size is the exception, see countOutput().
  *
  * How time is measured. There is a stack of the template calls in progress.
  * Whenever it changes, the time since the previous change goes to the template
@@ -147,6 +148,13 @@ final class Insights
     /** @var array<string, array{0:int,1:int,2:array<string,int>,3:array<string,int>}> path => count, ns, functions, templates */
     private static array $paths = [];
 
+    /** Bytes that went through our output buffer, see countOutput(). */
+    private static int $sent = 0;
+    /** Is our output buffer in place? */
+    private static bool $counting = false;
+    /** Was it still there when the page ended its answer with fastcgi_finish_request()? */
+    private static bool $answered = false;
+
     private static bool $finished = false;
 
     public static function start(): void
@@ -174,6 +182,7 @@ final class Insights
         self::hookTwig();
         self::hookBlade();
         self::hookFiles();
+        self::countOutput();
     }
 
     // ---------------------------------------------------------------- stack
@@ -624,6 +633,92 @@ final class Insights
         }
     }
 
+    // --------------------------------------------------------------- output
+
+    /**
+     * Echo can't be hooked, and PHP doesn't tell how much it sent. But with the setting output_buffering, as in
+     * DDEV, each request starts with an empty output buffer that everything goes through: echo, readfile(),
+     * php://output. This puts one that counts in its place, with the same size. So the page finds as many buffers
+     * as before, and what it writes leaves at the same moments. Without that buffer there is nothing to replace,
+     * and one more could change what a page does with its own.
+     */
+    private static function countOutput(): void
+    {
+        $buffers = ob_get_status(true);
+        if (count($buffers) !== 1 || $buffers[0]['name'] !== 'default output handler' || $buffers[0]['buffer_used'] !== 0) {
+            return;
+        }
+        ob_end_clean();
+        self::$counting = ob_start(static function (string $output, int $phase): string {
+            // Also called for output that the page throws away.
+            if (($phase & PHP_OUTPUT_HANDLER_CLEAN) === 0) {
+                self::$sent += strlen($output);
+            }
+            if (($phase & PHP_OUTPUT_HANDLER_FINAL) !== 0) {
+                self::$counting = false;
+            }
+
+            return $output;
+        }, $buffers[0]['chunk_size']);
+
+        // Laravel and Symfony end every answer with this. PHP sends nothing of what comes after it.
+        if (function_exists('fastcgi_finish_request')) {
+            \OpenTelemetry\Distro\hook(null, 'fastcgi_finish_request', static function (): void {
+                self::$answered = self::$answered || self::$counting;
+            });
+        }
+    }
+
+    /** Records the bytes of the body before compression, and what they are. Not when that isn't certain. */
+    private static function recordAnswer(object $root): void
+    {
+        // What PHP sends when the page doesn't say.
+        $type = ini_get('default_mimetype') . (ini_get('default_charset') ? '; charset=' . ini_get('default_charset') : '');
+        $headers = [];
+        foreach (headers_list() as $header) {
+            [$name, $value] = explode(':', $header, 2) + ['', ''];
+            $headers[strtolower($name)] = trim($value);
+        }
+        $size = self::bodySize($headers);
+        if ($size !== null) {
+            $root->setAttribute('http.response.body.size', $size);
+            $root->setAttribute('http.response.header.content-type', [$headers['content-type'] ?? $type]);
+        }
+    }
+
+    /** @param array<string, string> $headers */
+    private static function bodySize(array $headers): ?int
+    {
+        // No body is sent, whatever the page wrote.
+        if (($_SERVER['REQUEST_METHOD'] ?? '') === 'HEAD' || in_array(http_response_code(), [204, 304], true)) {
+            return null;
+        }
+        // Compressed by the page itself, or a file that the web server sends.
+        if (isset($headers['content-encoding']) || isset($headers['x-accel-redirect']) || isset($headers['x-sendfile'])) {
+            return null;
+        }
+        $length = ctype_digit($headers['content-length'] ?? '') ? (int) $headers['content-length'] : null;
+        if (self::$answered) {
+            return self::$sent;
+        }
+        // PHP throws all buffers away when memory runs out, without telling ours.
+        $buffers = ob_get_status(true);
+        if (!self::$counting || $buffers === []) {
+            // The page took our buffer away, as Craft does before it sends a file. Then it gives the size itself.
+            return $length;
+        }
+        $size = self::$sent + array_shift($buffers)['buffer_used'];
+        // Those that the page left open. PHP sends what is in them after this.
+        foreach ($buffers as $buffer) {
+            if ($buffer['name'] !== 'default output handler') {
+                return $length;
+            }
+            $size += $buffer['buffer_used'];
+        }
+
+        return $size;
+    }
+
     // --------------------------------------------------------------- finish
 
     private static function finish(): void
@@ -695,6 +790,8 @@ final class Insights
             $rows[] = $row;
         }
         $root->setAttribute('file.top_paths', self::json($rows));
+
+        self::recordAnswer($root);
 
         $root->setAttribute('insights.parts', 'templates,files');
         $root->setAttribute('insights.overhead_ms', self::ms(self::$overhead + hrtime(true) - $begin));
