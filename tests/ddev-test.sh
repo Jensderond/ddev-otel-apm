@@ -58,6 +58,11 @@ recorded() { # [path]
   if [[ "${body}" == *insights.parts* ]]; then echo insights; elif [[ "${body}" == *resourceSpans* ]]; then echo tracing; else echo nothing; fi
 }
 
+# Did the last recorded() get samples of PHP functions?
+sampled() {
+  if [ "$(curl -sk "${url}:16687/api/v3/traces/$(cat "${dir}.trace")" | grep -c code.stacktrace)" -gt 0 ]; then echo yes; else echo no; fi
+}
+
 # Is the trace of the last recorded() in the Jaeger of this project?
 arrived_in() { # <url>
   curl -sk "$1:16687/api/v3/traces/$(cat "${dir}.trace")" | grep -o resourceSpans | head -1 || true
@@ -186,6 +191,17 @@ test_switch() {
   expect "off after a restart" nothing
   quiet ddev apm on
   expect "on again, insights still on" insights
+
+  quiet ddev apm functions on
+  check "functions on: insights stay" insights "$(recorded '/?queries')"
+  check "functions on: sampled, without a restart" yes "$(sampled)"
+  check "functions on: status" 1 "$(ddev apm | grep -c 'PHP functions:      sampled')"
+  quiet ddev restart -y
+  recorded '/?queries' >/dev/null
+  check "functions on: after a restart" yes "$(sampled)"
+  quiet ddev apm functions off
+  check "functions off: insights stay" insights "$(recorded '/?queries')"
+  check "functions off: no samples" no "$(sampled)"
 
   quiet ddev stop
   check "status while stopped" "Template insights:  on at the next 'ddev start'" "$(ddev apm | grep insights)"

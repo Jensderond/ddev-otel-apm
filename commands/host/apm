@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #ddev-generated
-## Description: PHP tracing (OpenTelemetry -> Jaeger): on/off without a rebuild, template and file insights, status, analyze a request for N+1 and slow queries, compare two analyses
-## Usage: apm [on|off|status|insights on|off|analyze [URL|/path|trace-id] [--repeat=N] [--json]|compare BEFORE AFTER [--json]]
+## Description: PHP tracing (OpenTelemetry -> Jaeger): on/off without a rebuild, template and file insights, sampled PHP functions, status, analyze a request for N+1 and slow queries, compare two analyses
+## Usage: apm [on|off|status|insights on|off|functions on|off|analyze [URL|/path|trace-id] [--repeat=N] [--json]|compare BEFORE AFTER [--json]]
 ## Example: "ddev apm" or "ddev apm off" or "ddev apm insights on" or "ddev apm analyze /" or "ddev apm analyze / --repeat=5 --json" or "ddev apm compare before.json after.json"
 
 set -euo pipefail
@@ -26,7 +26,7 @@ ui_url() {
   echo "https://${host%%[:/]*}:16687"
 }
 
-# What the web container uses now: "<tracing> <insights>", each true or false.
+# What the web container uses now: "<tracing> <insights> <functions>", each true or false.
 # The toggle file wins over the environment the container was started with.
 runtime_state() {
   ddev exec --raw bash -c '
@@ -38,7 +38,10 @@ runtime_state() {
       i=${OTEL_PHP_USER_BOOTSTRAP_PHP_FILE:-}
     fi
     [ "$i" = "$0" ] && i=true || i=false
-    echo "${t:-${OTEL_PHP_ENABLED:-true}} $i"
+    s=$(sed -n "s/^opentelemetry_distro.inferred_spans_enabled=//p" $f 2>/dev/null)
+    s=${s:-${OTEL_PHP_INFERRED_SPANS_ENABLED:-false}}
+    case "$s" in true | 1 | on | yes) s=true ;; *) s=false ;; esac
+    echo "${t:-${OTEL_PHP_ENABLED:-true}} $i $s"
   ' "${INSIGHTS}" </dev/null
 }
 
@@ -47,7 +50,7 @@ runtime_state() {
 # OTEL_SDK_DISABLED is only ever set here, never in the env file, because the
 # SDK reads env before ini and a stale env value would win.
 write_toggle() {
-  local enabled=$1 insights=$2 sdk_disabled=true
+  local enabled=$1 insights=$2 functions=$3 sdk_disabled=true
   [ "${enabled}" = true ] && sdk_disabled=false
   ddev exec --raw bash -c "
     # The setting is written only when it is about our own file, so that a
@@ -58,10 +61,15 @@ write_toggle() {
     elif [ \"\${OTEL_PHP_USER_BOOTSTRAP_PHP_FILE:-}\" = '${INSIGHTS}' ]; then
       line='opentelemetry_distro.user_bootstrap_php_file='
     fi
+    # Below 10 ms parts of the traces get lost, and the usual 50 ms sees very little.
+    functions='opentelemetry_distro.inferred_spans_enabled=${functions}'
+    if [ '${functions}' = true ] && [ -z \"\${OTEL_PHP_INFERRED_SPANS_SAMPLING_INTERVAL:-}\" ]; then
+      functions=\"\$functions\"\$'\\n'opentelemetry_distro.inferred_spans_sampling_interval=10ms
+    fi
     found=0
     for f in ${TOGGLE_GLOB}; do
       [ -w \"\$f\" ] || continue
-      printf '; Written by ddev apm\nopentelemetry_distro.enabled=%s\nOTEL_SDK_DISABLED=%s\n%s\n' '${enabled}' '${sdk_disabled}' \"\$line\" > \"\$f\"
+      printf '; Written by ddev apm\nopentelemetry_distro.enabled=%s\nOTEL_SDK_DISABLED=%s\n%s\n%s\n' '${enabled}' '${sdk_disabled}' \"\$functions\" \"\$line\" > \"\$f\"
       found=1
     done
     [ \$found = 1 ] || { echo 'otel-apm: toggle file missing; run ddev restart to build the instrumented image.' >&2; exit 1; }
@@ -116,11 +124,11 @@ store() {
 }
 
 apply() {
-  local enabled=$1 insights
+  local enabled=$1 insights functions
 
   if web_running; then
-    read -r _ insights < <(runtime_state)
-    write_toggle "${enabled}" "${insights}"
+    read -r _ insights functions < <(runtime_state)
+    write_toggle "${enabled}" "${insights}" "${functions}"
   fi
   store --otel-php-enabled="${enabled}"
   if [ "${enabled}" = true ] && ! php_supported; then
@@ -137,7 +145,7 @@ apply() {
 }
 
 apply_insights() {
-  local insights=$1 enabled file="" own
+  local insights=$1 enabled functions file="" own
   own=$(own_bootstrap)
   if [ "${insights}" = true ]; then
     file=${INSIGHTS}
@@ -153,8 +161,8 @@ apply_insights() {
   fi
 
   if web_running; then
-    read -r enabled _ < <(runtime_state)
-    write_toggle "${enabled}" "${insights}"
+    read -r enabled _ functions < <(runtime_state)
+    write_toggle "${enabled}" "${insights}" "${functions}"
   else
     enabled=$(ddev dotenv get "${ENV_FILE}" --otel-php-enabled 2>/dev/null || echo true)
   fi
@@ -171,13 +179,46 @@ apply_insights() {
   fi
 }
 
+# Samples of what PHP is doing, so that you see which functions take the time.
+apply_functions() {
+  local functions=$1 enabled insights settings
+  if [ "${functions}" = true ] && ! php_supported; then
+    echo "Tracing needs PHP 8.2 or newer, and this project uses PHP ${DDEV_PHP_VERSION}. Nothing has changed." >&2
+    exit 1
+  fi
+
+  if web_running; then
+    read -r enabled insights _ < <(runtime_state)
+    write_toggle "${enabled}" "${insights}" "${functions}"
+  else
+    enabled=$(ddev dotenv get "${ENV_FILE}" --otel-php-enabled 2>/dev/null || echo true)
+  fi
+  settings=(--otel-php-inferred-spans-enabled="${functions}")
+  if [ "${functions}" = true ] && [ -z "$(ddev dotenv get "${ENV_FILE}" --otel-php-inferred-spans-sampling-interval 2>/dev/null || true)" ]; then
+    settings+=(--otel-php-inferred-spans-sampling-interval=10ms)
+  fi
+  store "${settings[@]}"
+
+  if web_running; then
+    echo "Sampling PHP functions $(word "${functions}")."
+  else
+    echo "Sampling PHP functions will be $(word "${functions}") at the next 'ddev start'."
+  fi
+  if [ "${functions}" = true ]; then
+    echo "It makes pages slower: turn it off with 'ddev apm functions off' before you measure times."
+    if [ "${enabled}" != true ]; then
+      echo "Tracing itself is off, so nothing is recorded: turn it on with 'ddev apm on'."
+    fi
+  fi
+}
+
 status() {
-  local persisted runtime="(web container not running)" insights="" loaded="" jaeger="stopped"
+  local persisted runtime="(web container not running)" insights="" functions="" loaded="" jaeger="stopped"
   persisted=$(ddev dotenv get "${ENV_FILE}" --otel-php-enabled 2>/dev/null || echo "?")
   if web_running; then
     loaded=not-loaded
     if grep -q '^opentelemetry_distro' <<<"$(fpm_info || true)"; then loaded=loaded; fi
-    read -r runtime insights < <(runtime_state)
+    read -r runtime insights functions < <(runtime_state)
   fi
   docker inspect -f '{{.State.Running}}' "ddev-${DDEV_SITENAME}-jaeger" 2>/dev/null | grep -q true && jaeger="running"
 
@@ -191,6 +232,12 @@ status() {
     insights=$(ddev dotenv get "${ENV_FILE}" --otel-php-user-bootstrap-php-file 2>/dev/null || true)
     if [ "${insights}" = "${INSIGHTS}" ]; then insights=on; else insights=off; fi
     echo "Template insights:  ${insights} at the next 'ddev start'"
+  fi
+  if [ -z "${functions}" ]; then
+    functions=$(ddev dotenv get "${ENV_FILE}" --otel-php-inferred-spans-enabled 2>/dev/null || true)
+  fi
+  if [ "${functions}" = true ]; then
+    echo "PHP functions:      sampled, which makes pages slower"
   fi
   if [ -n "$(ddev dotenv get "${ENV_FILE}" --otel-php-excluded-urls 2>/dev/null || true)" ]; then
     echo "Not recorded:       addresses that match OTEL_PHP_EXCLUDED_URLS in ${ENV_FILE}"
@@ -372,6 +419,16 @@ case "${1:-status}" in
         ;;
     esac
     ;;
+  functions)
+    case "${2:-}" in
+      on | enable | true) apply_functions true ;;
+      off | disable | false) apply_functions false ;;
+      *)
+        echo "Usage: ddev apm functions on|off" >&2
+        exit 1
+        ;;
+    esac
+    ;;
   analyze | analyse)
     shift
     analyze "$@"
@@ -381,7 +438,7 @@ case "${1:-status}" in
     compare "$@"
     ;;
   *)
-    echo "Usage: ddev apm [on|off|status|insights|analyze|compare]" >&2
+    echo "Usage: ddev apm [on|off|status|insights|functions|analyze|compare]" >&2
     exit 1
     ;;
 esac

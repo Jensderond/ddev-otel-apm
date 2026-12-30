@@ -967,7 +967,7 @@ function printReport(array $report, array $cfg): void
         } else {
             $out[] = '  The trace has no spans for PHP code, so this is where the time sits, not which code uses it.';
             $out[] = "  For that, profile the page (ddev xhprof on), or turn on sampled stack spans:";
-            $out[] = '  ddev dotenv set .ddev/.env.web.otel-apm --otel-php-inferred-spans-enabled=true --otel-php-inferred-spans-sampling-interval=10ms && ddev restart';
+            $out[] = '  ddev apm functions on     (it makes pages slower, so turn it off again)';
         }
     }
 
